@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <linearGradient id="warmWall" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5EDE0"/>
+      <stop offset="100%" stop-color="#D6C4AD"/>
+    </linearGradient>
+    <clipPath id="frameClip">
+      <rect x="16" y="24" width="96" height="80" rx="14"/>
+    </clipPath>
+  </defs>
+  <!-- Outer frame with ~12% padding for clean light/dark theme contrast -->
+  <rect x="14" y="22" width="100" height="84" rx="16" fill="#0F172A"/>
+  <g clip-path="url(#frameClip)">
+    <!-- Split studio backdrop: left warm studio wall, right deep slate gradient -->
+    <rect x="16" y="24" width="48" height="80" fill="url(#warmWall)"/>
+    <rect x="64" y="24" width="48" height="80" fill="url(#bgGrad)"/>
+    <!-- Subtle architectural slat lines on right side -->
+    <line x1="78" y1="24" x2="78" y2="104" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3"/>
+    <line x1="90" y1="24" x2="90" y2="104" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3"/>
+    <line x1="102" y1="24" x2="102" y2="104" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3"/>
+    <!-- Clean divider line -->
+    <line x1="64" y1="24" x2="64" y2="104" stroke="#FFFFFF" stroke-opacity="0.7" stroke-width="1.5" stroke-dasharray="4 3"/>
+    <!-- Crisp speaker silhouette untouched in foreground -->
+    <circle cx="64" cy="54" r="14" fill="#0F172A" stroke="#FFFFFF" stroke-width="2.5"/>
+    <path d="M36 106 C38 82, 50 74, 64 74 C78 74, 90 82, 92 106 Z" fill="#0F172A" stroke="#FFFFFF" stroke-width="2.5" stroke-linejoin="round"/>
+  </g>
+  <!-- Crisp outer border ring -->
+  <rect x="15" y="23" width="98" height="82" rx="15" fill="none" stroke="#E2E8F0" stroke-opacity="0.55" stroke-width="2"/>
+  <!-- Small studio sparkle accent -->
+  <path d="M98 34 L100 39 L105 41 L100 43 L98 48 L96 43 L91 41 L96 39 Z" fill="#FDE68A"/>
+</svg>

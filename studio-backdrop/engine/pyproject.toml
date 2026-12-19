@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "studio-backdrop"
+version = "1.0.0"
+description = "Local flicker-free video background replacement with bundled minimalist studio presets and lossless audio passthrough."
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    # Pinned <1.24.0 so macOS Intel (x86_64) gets official prebuilt wheels
+    # (1.23.2 on macOS 13+, 1.19.2 universal2 on macOS 11-12) alongside arm64/Linux/Win.
+    "onnxruntime>=1.19.0,<1.24.0",
+    "numpy>=1.26.0,<3.0.0",
+    "pillow>=10.3.0",
+    "imageio-ffmpeg>=0.6.0",
+]
+
+[project.scripts]
+studio-backdrop = "studio_backdrop.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["studio_backdrop"]

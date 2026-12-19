@@ -1,0 +1,47 @@
+{
+  "default": "warm-minimalist-office",
+  "presets": [
+    {
+      "id": "warm-minimalist-office",
+      "title": "Warm Minimalist Office",
+      "description": "Bright warm plaster studio wall with a softly blurred oak shelf on the left and subtle greenery on the right. Matches bright white-wall lighting effortlessly.",
+      "lighting": "bright warm daylight",
+      "filename": "warm-minimalist-office.jpg"
+    },
+    {
+      "id": "nordic-wood-slats",
+      "title": "Nordic Wood Slats",
+      "description": "Modern Scandinavian light-oak acoustic slat accent wall over matte felt with soft side daylight. Clean YouTube & podcast creator look.",
+      "lighting": "soft directional daylight",
+      "filename": "nordic-wood-slats.jpg"
+    },
+    {
+      "id": "soft-architectural-loft",
+      "title": "Soft Architectural Loft",
+      "description": "Airy sand-and-ivory limewash wall with diffused linen curtain daylight and subtle architectural depth. Calm, modern, zero distractions.",
+      "lighting": "airy diffused daylight",
+      "filename": "soft-architectural-loft.jpg"
+    },
+    {
+      "id": "cozy-bookshelf-bokeh",
+      "title": "Cozy Bookshelf Bokeh",
+      "description": "Contemporary bright study with built-in neutral oak shelving and warm lamp glow rendered in creamy shallow depth of field.",
+      "lighting": "balanced warm interior",
+      "filename": "cozy-bookshelf-bokeh.jpg"
+    },
+    {
+      "id": "studio-warm-gradient",
+      "title": "Studio Warm Gradient",
+      "description": "Minimalist photography studio seamless paper backdrop in soft warm greige with a gentle radial key-light glow and zero objects.",
+      "lighting": "even studio key light",
+      "filename": "studio-warm-gradient.jpg"
+    },
+    {
+      "id": "studio-cool-slate",
+      "title": "Studio Cool Slate",
+      "description": "Refined executive matte cool slate blue-grey seamless backdrop with subtle centered studio lighting. Great for tech talks and keynotes.",
+      "lighting": "neutral studio key light",
+      "filename": "studio-cool-slate.jpg"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+.DS_Store
+.ai-workflow.json
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+studio-backdrop/engine/.venv/
+studio-backdrop/models/*.onnx
+processed/
+previews/
