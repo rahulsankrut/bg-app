@@ -78,9 +78,10 @@ Key flags for headless batch runs:
 - **Recursive folders**: Pass `--recursive` to preserve subfolder hierarchy inside `--output`.
 - **Custom naming**: Outputs default to `<stem>_<preset>.mp4`. Pass `--suffix ""` to keep identical filenames inside `--output`.
 - **Intel Mac CPU speed tuning**:
-  - `--speed balanced` (default): `rvm_mobilenetv3_fp32.onnx` at 512px internal matting — best quality/speed balance on Intel Mac CPU.
+  - `--speed balanced` (default): `rvm_mobilenetv3_fp32.onnx` at 512px internal matting — **strongly recommended for plain white walls** (virtually identical edges to `resnet50` at 4–6× higher speed).
   - `--speed fast`: `rvm_mobilenetv3_fp32.onnx` at 384px internal matting — ~1.5–1.8× faster for long multi-video batches.
-  - `--speed quality`: `rvm_resnet50_fp32.onnx` (auto-downloads 102 MB) — highest fine-hair precision, slower on CPU.
+  - `--speed quality`: `rvm_resnet50_fp32.onnx` (auto-downloads 102 MB) — only needed for cluttered non-white backgrounds; noticeably slower on Intel CPU.
+  - `--matte-max-side 1920` (default): For 4K (`3840×2160`) footage, runs the ONNX matte at 1080p and composites onto **100% full native 4K camera pixels** (~5× faster and ~5× less RAM with virtually identical edges). Pass `--matte-max-side 0` only to force full-4K ONNX.
   - `--threads <N>`: Limit CPU threads if the user wants to keep their laptop cool/quiet during background batches (e.g., `--threads 4`).
 - **Look fine-tuning** (if the user wants tweaks after previewing):
   - `--bg-blur <0..25>`: Add extra soft depth-of-field bokeh to the backdrop (presets already have natural camera bokeh, so `0` is default).
@@ -88,9 +89,12 @@ Key flags for headless batch runs:
   - `--bg-zoom <1.0..1.4>`: Punch in subtly on the backdrop.
   - `--edge-tightness <-1.0..1.0>`: Positive values tighten the cutout slightly; negative values soften wispy hair edges.
 
-## Running Long Batch Jobs
+## Running & Monitoring Long Batch Jobs
 
-For large folders (e.g., multiple multi-minute 1080p videos on an Intel Mac), run `"${RUN_SH}" render ...` with `WaitMsBeforeAsync: 5000` and `NotificationTimeoutSeconds: 300` so the command runs cleanly in the background and notifies you upon completion (avoid polling in a tight loop).
+For large folders or 4K videos on an Intel Mac:
+1. Run `"${RUN_SH}" render ... --json` with `WaitMsBeforeAsync: 5000` and `NotificationTimeoutSeconds: 300` so it executes cleanly in the background without polling in a tight loop.
+2. **Exact live progress**: Even with `--json`, live `%` / FPS / ETA updates stream to `stderr` AND are written every 2 seconds to `<output_dir>/.studio_backdrop_progress.json` (`frames_done`, `frames_total_est`, `percent`, `render_fps`, `eta_sec`, `video_encoder`). Read that file whenever checking progress!
+3. If `doctor` reports `recommended_encoder: libx264` on macOS (e.g. because `imageio-ffmpeg` doesn't bundle VideoToolbox), tell the user that installing Homebrew `ffmpeg` (`brew install ffmpeg`) unlocks near-0%-CPU `h264_videotoolbox` hardware encoding on Intel QuickSync and Apple Silicon.
 
 ## Guarantees to Preserve
 

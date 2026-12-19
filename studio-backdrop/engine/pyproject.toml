@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "studio-backdrop"
-version = "1.0.0"
+version = "1.1.0"
 description = "Local flicker-free video background replacement with bundled minimalist studio presets and lossless audio passthrough."
 requires-python = ">=3.10,<3.14"
 dependencies = [

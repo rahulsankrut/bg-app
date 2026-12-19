@@ -1,7 +1,7 @@
 {
   "name": "studio-backdrop",
   "displayName": "Studio Backdrop",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "repository": "https://github.com/rahulsankrut/bg-app",
   "description": "Batch-replace plain white-wall video backgrounds with minimalist studio presets while keeping the speaker and original audio completely untouched. Runs locally on macOS (Intel & Apple Silicon), Linux, and Windows.",
   "logo": "assets/logo.svg",

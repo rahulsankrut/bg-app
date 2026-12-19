@@ -113,6 +113,23 @@ def _cover_crop_resize(img: Image.Image, target_w: int, target_h: int, zoom: flo
     return img.resize((target_w, target_h), resample=Image.Resampling.LANCZOS, box=box)
 
 
+def style_background_pil_image(
+    img: Image.Image,
+    target_w: int,
+    target_h: int,
+    blur: float = 0.0,
+    brightness: float = 1.0,
+    zoom: float = 1.0,
+) -> Image.Image:
+    """Return styled RGB PIL Image of exact size (target_w, target_h)."""
+    fitted = _cover_crop_resize(img, target_w, target_h, zoom=zoom)
+    if blur and blur > 0.0:
+        fitted = fitted.filter(ImageFilter.GaussianBlur(radius=float(blur)))
+    if brightness and abs(brightness - 1.0) > 1e-3:
+        fitted = ImageEnhance.Brightness(fitted).enhance(float(brightness))
+    return fitted
+
+
 def style_background_pil(
     img: Image.Image,
     target_w: int,
@@ -122,12 +139,29 @@ def style_background_pil(
     zoom: float = 1.0,
 ) -> np.ndarray:
     """Return float32 RGB [0, 1] array of shape (target_h, target_w, 3)."""
-    fitted = _cover_crop_resize(img, target_w, target_h, zoom=zoom)
-    if blur and blur > 0.0:
-        fitted = fitted.filter(ImageFilter.GaussianBlur(radius=float(blur)))
-    if brightness and abs(brightness - 1.0) > 1e-3:
-        fitted = ImageEnhance.Brightness(fitted).enhance(float(brightness))
+    fitted = style_background_pil_image(
+        img, target_w, target_h, blur=blur, brightness=brightness, zoom=zoom
+    )
     return np.asarray(fitted, dtype=np.float32) * (1.0 / 255.0)
+
+
+def prepare_static_background_pil(
+    path: Path,
+    target_w: int,
+    target_h: int,
+    blur: float = 0.0,
+    brightness: float = 1.0,
+    zoom: float = 1.0,
+) -> Image.Image:
+    with Image.open(path) as img:
+        return style_background_pil_image(
+            img,
+            target_w=target_w,
+            target_h=target_h,
+            blur=blur,
+            brightness=brightness,
+            zoom=zoom,
+        )
 
 
 def prepare_static_background(
@@ -138,19 +172,21 @@ def prepare_static_background(
     brightness: float = 1.0,
     zoom: float = 1.0,
 ) -> np.ndarray:
-    with Image.open(path) as img:
-        return style_background_pil(
-            img,
+    return np.asarray(
+        prepare_static_background_pil(
+            path,
             target_w=target_w,
             target_h=target_h,
             blur=blur,
             brightness=brightness,
             zoom=zoom,
-        )
+        ),
+        dtype=np.float32,
+    ) * (1.0 / 255.0)
 
 
 class BackgroundProvider:
-    """Provides float32 RGB [0, 1] background frames (static image or looping video)."""
+    """Provides RGB PIL Image background frames (static image cached once, or looping video)."""
 
     def __init__(
         self,
@@ -169,13 +205,13 @@ class BackgroundProvider:
         self.blur = blur
         self.brightness = brightness
         self.zoom = zoom
-        self._static_frame: Optional[np.ndarray] = None
+        self._static_frame: Optional[Image.Image] = None
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._frame_bytes = target_w * target_h * 3
 
     def __enter__(self) -> "BackgroundProvider":
         if not self.resolved.is_video:
-            self._static_frame = prepare_static_background(
+            self._static_frame = prepare_static_background_pil(
                 self.resolved.path,
                 self.target_w,
                 self.target_h,
@@ -207,22 +243,23 @@ class BackgroundProvider:
             self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         return self
 
-    def next_frame(self) -> np.ndarray:
+    def next_frame(self) -> Image.Image:
         if self._static_frame is not None:
             return self._static_frame
         assert self._proc is not None and self._proc.stdout is not None
         buf = self._proc.stdout.read(self._frame_bytes)
         if len(buf) != self._frame_bytes:
             raise RuntimeError(f"Background video stream ended early: {self.resolved.path}")
-        arr = np.frombuffer(buf, dtype=np.uint8).reshape((self.target_h, self.target_w, 3))
-        frame_f = arr.astype(np.float32) * (1.0 / 255.0)
+        img = Image.frombytes("RGB", (self.target_w, self.target_h), buf)
         if self.brightness and abs(self.brightness - 1.0) > 1e-3:
-            frame_f = np.clip(frame_f * float(self.brightness), 0.0, 1.0)
-        return frame_f
+            img = ImageEnhance.Brightness(img).enhance(float(self.brightness))
+        return img
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if self._proc is not None:
             try:
+                if self._proc.stdout is not None:
+                    self._proc.stdout.close()
                 self._proc.terminate()
                 self._proc.wait(timeout=3)
             except Exception:

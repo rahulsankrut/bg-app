@@ -119,13 +119,14 @@ def _cmd_preview(args: argparse.Namespace) -> int:
     opts = RenderOptions(
         background=args.bg,
         speed=args.speed,
+        matte_max_side=args.matte_max_side,
         bg_blur=args.bg_blur,
         bg_brightness=args.bg_brightness,
         bg_zoom=args.bg_zoom,
         edge_tightness=args.edge_tightness,
         white_despill=not args.no_white_despill,
         threads=args.threads,
-        quiet=args.json,
+        quiet=args.quiet or args.json,
     )
     result = generate_preview(
         input_path=src,
@@ -146,6 +147,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
     opts = RenderOptions(
         background=args.bg,
         speed=args.speed,
+        matte_max_side=args.matte_max_side,
         bg_blur=args.bg_blur,
         bg_brightness=args.bg_brightness,
         bg_zoom=args.bg_zoom,
@@ -156,7 +158,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         threads=args.threads,
         skip_existing=not args.overwrite,
         suffix=args.suffix,
-        quiet=args.json,
+        quiet=args.quiet,
     )
     summary = render_batch(
         inputs=[Path(p) for p in args.inputs],
@@ -211,7 +213,16 @@ def build_parser() -> argparse.ArgumentParser:
             "--speed",
             choices=["fast", "balanced", "quality"],
             default="balanced",
-            help="Matting speed/quality tradeoff (default: balanced).",
+            help="Matting speed/quality tradeoff (default: balanced; recommended for white walls).",
+        )
+        p.add_argument(
+            "--matte-max-side",
+            type=int,
+            default=1920,
+            help=(
+                "Max long-side resolution for the ONNX matting pass while keeping output at full "
+                "native resolution (default: 1920 = 1080p matte composited onto native 4K; 0 = full native matte)."
+            ),
         )
         p.add_argument(
             "--bg-blur",
@@ -248,7 +259,8 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help="CPU thread count for ONNX Runtime (default: auto).",
         )
-        p.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+        p.add_argument("--quiet", action="store_true", help="Suppress stderr progress updates.")
+        p.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout.")
 
     # preview
     p_prev = sub.add_parser(

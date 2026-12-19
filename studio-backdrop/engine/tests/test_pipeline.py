@@ -51,6 +51,24 @@ class TestPresetsAndCompositing(unittest.TestCase):
         expected_bg = np.rint(bg[0, 0] * 255).astype(np.uint8)
         np.testing.assert_array_equal(out[0, 0], expected_bg)
 
+    def test_decoupled_2x_matte_preserves_full_res_interior_pixels(self) -> None:
+        # Simulates 4K full-res frame composited with a 2x-downscaled 1080p matte
+        full_h, full_w = 64, 64
+        mh, mw = 32, 32
+        rng = np.random.default_rng(42)
+        src = rng.integers(20, 220, size=(full_h, full_w, 3), dtype=np.uint8)
+        fgr = np.full((mh, mw, 3), [0.1, 0.2, 0.9], dtype=np.float32)
+        bg = np.full((full_h, full_w, 3), [240, 230, 210], dtype=np.uint8)
+        pha = np.zeros((mh, mw, 1), dtype=np.float32)
+        pha[8:24, 8:24, 0] = 0.99  # Solid interior in matte space -> [16:48, 16:48] full-res
+
+        out = composite_frame(src, fgr, pha, bg, white_despill=True)
+        self.assertEqual(out.shape, (full_h, full_w, 3))
+        # Well inside solid interior (away from 2px bilinear transition): bit-exact original 4K pixels
+        np.testing.assert_array_equal(out[20:44, 20:44], src[20:44, 20:44])
+        # Far in background: exact bg pixels
+        np.testing.assert_array_equal(out[0:10, 0:10], bg[0:10, 0:10])
+
 
 class TestEndToEndBatchAndAudioIntegrity(unittest.TestCase):
     def test_batch_render_and_lossless_audio_copy(self) -> None:
@@ -88,6 +106,11 @@ class TestEndToEndBatchAndAudioIntegrity(unittest.TestCase):
             self.assertEqual(summary1["rendered"], 2)
             self.assertEqual(summary1["errors"], 0)
             self.assertTrue((out_dir / "batch_report.json").is_file())
+            progress_file = out_dir / ".studio_backdrop_progress.json"
+            self.assertTrue(progress_file.is_file())
+            prog = json.loads(progress_file.read_text(encoding="utf-8"))
+            self.assertEqual(prog["status"], "completed")
+            self.assertEqual(prog["percent"], 100.0)
 
             out1 = out_dir / "take_01_studio-cool-slate.mp4"
             self.assertTrue(out1.is_file())

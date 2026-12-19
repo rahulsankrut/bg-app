@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import queue
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -26,15 +29,19 @@ from .presets import (
     BackgroundProvider,
     ResolvedBackground,
     load_presets,
-    prepare_static_background,
+    prepare_static_background_pil,
     resolve_background,
+    style_background_pil_image,
 )
+
+PROGRESS_FILENAME = ".studio_backdrop_progress.json"
 
 
 @dataclass
 class RenderOptions:
     background: str = "warm-minimalist-office"
     speed: str = "balanced"
+    matte_max_side: int = 1920
     bg_blur: float = 0.0
     bg_brightness: float = 1.0
     bg_zoom: float = 1.0
@@ -56,6 +63,8 @@ class VideoRenderResult:
     background: str
     width: int = 0
     height: int = 0
+    matte_width: int = 0
+    matte_height: int = 0
     fps: float = 0.0
     frames_processed: int = 0
     elapsed_sec: float = 0.0
@@ -63,6 +72,23 @@ class VideoRenderResult:
     audio_mode: str = ""
     video_encoder: str = ""
     error: Optional[str] = None
+
+
+def _write_progress_atomic(progress_path: Optional[Path], payload: dict) -> None:
+    if progress_path is None:
+        return
+    try:
+        progress_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = progress_path.with_name(f"{progress_path.name}.tmp")
+        payload_out = {
+            **payload,
+            "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        tmp.write_text(json.dumps(payload_out, indent=2), encoding="utf-8")
+        tmp.replace(progress_path)
+    except Exception:
+        # Never fail a video render over a progress file write
+        pass
 
 
 def discover_videos(
@@ -115,8 +141,11 @@ def render_single_video(
     options: RenderOptions,
     ffmpeg_bin: Optional[str] = None,
     video_enc_args: Optional[list[str]] = None,
+    progress_path: Optional[Path] = None,
+    batch_index: int = 1,
+    batch_total: int = 1,
 ) -> VideoRenderResult:
-    """Stream-process one video: decode -> RVM matte -> composite -> encode + lossless audio copy."""
+    """Stream-process one video with overlapped Decode -> ONNX/Composite -> Encode queues."""
     input_path = Path(input_path)
     output_path = Path(output_path)
 
@@ -136,13 +165,16 @@ def render_single_video(
     enc_name = enc_args[1] if len(enc_args) >= 2 else "unknown"
     audio_args, audio_mode = choose_audio_args(info)
 
+    matte_w, matte_h = engine.config.matte_dimensions_for(info.width, info.height)
+    downsample_ratio = engine.config.downsample_ratio_for(matte_w, matte_h)
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_output = output_path.with_name(f".{output_path.stem}.tmp{output_path.suffix}")
     if tmp_output.exists():
         tmp_output.unlink(missing_ok=True)
 
-    # Decode stream: FFmpeg auto-rotates, normalizes to even dimensions, and outputs CFR
-    # matching the probed nominal FPS so audio stays locked in sync even for VFR phone clips.
+    # Decode stream: FFmpeg auto-rotates, normalizes even dimensions, and outputs CFR
+    # matching the probed nominal FPS so audio stays locked in sync even for VFR clips.
     decode_cmd = [
         ffmpeg_bin,
         "-v", "error",
@@ -174,7 +206,6 @@ def render_single_video(
         str(tmp_output),
     ]
 
-    downsample_ratio = engine.config.downsample_ratio_for(info.width, info.height)
     frame_bytes = info.width * info.height * 3
     engine.reset()
 
@@ -182,6 +213,51 @@ def render_single_video(
     frames_done = 0
     dec_proc: Optional[subprocess.Popen[bytes]] = None
     enc_proc: Optional[subprocess.Popen[bytes]] = None
+
+    _write_progress_atomic(
+        progress_path,
+        {
+            "status": "running",
+            "video": input_path.name,
+            "video_index": batch_index,
+            "videos_total": batch_total,
+            "background": resolved_bg.label,
+            "speed": options.speed,
+            "width": info.width,
+            "height": info.height,
+            "matte_width": matte_w,
+            "matte_height": matte_h,
+            "video_encoder": enc_name,
+            "audio_mode": audio_mode,
+            "frames_done": 0,
+            "frames_total_est": info.frame_count_est,
+            "percent": 0.0,
+            "render_fps": 0.0,
+            "elapsed_sec": 0.0,
+            "eta_sec": None,
+        },
+    )
+
+    read_q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=2)
+    write_q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=2)
+    stop_event = threading.Event()
+    worker_errors: list[Exception] = []
+
+    def _drain_queue(q: queue.Queue) -> None:
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+
+    def _put_with_stop(q: queue.Queue, item: Optional[bytes]) -> bool:
+        while not stop_event.is_set():
+            try:
+                q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     try:
         with BackgroundProvider(
@@ -206,60 +282,149 @@ def render_single_video(
             assert dec_proc.stdout is not None
             assert enc_proc.stdin is not None
 
+            def _reader_worker() -> None:
+                try:
+                    assert dec_proc is not None and dec_proc.stdout is not None
+                    while not stop_event.is_set():
+                        raw = dec_proc.stdout.read(frame_bytes)
+                        if not raw or len(raw) < frame_bytes:
+                            break
+                        if not _put_with_stop(read_q, raw):
+                            break
+                except Exception as exc:
+                    worker_errors.append(exc)
+                    stop_event.set()
+                finally:
+                    # Signal EOF cleanly
+                    try:
+                        read_q.put(None, timeout=1.0)
+                    except queue.Full:
+                        pass
+
+            def _writer_worker() -> None:
+                try:
+                    assert enc_proc is not None and enc_proc.stdin is not None
+                    while True:
+                        chunk = write_q.get()
+                        if chunk is None:
+                            break
+                        enc_proc.stdin.write(chunk)
+                except Exception as exc:
+                    worker_errors.append(exc)
+                    stop_event.set()
+                finally:
+                    try:
+                        if enc_proc is not None and enc_proc.stdin is not None:
+                            enc_proc.stdin.close()
+                    except Exception:
+                        pass
+
+            reader_t = threading.Thread(target=_reader_worker, daemon=True)
+            writer_t = threading.Thread(target=_writer_worker, daemon=True)
+            reader_t.start()
+            writer_t.start()
+
             last_log = t0
             while True:
-                raw = dec_proc.stdout.read(frame_bytes)
-                if not raw:
-                    break
-                if len(raw) < frame_bytes:
+                raw = read_q.get()
+                if raw is None or stop_event.is_set():
                     break
 
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape(
                     (info.height, info.width, 3)
                 )
+                matte_in = engine.prepare_matte_input(frame, matte_w, matte_h)
 
                 if frames_done == 0:
-                    engine.warmup_on_frame(frame, downsample_ratio)
+                    engine.warmup_on_frame(matte_in, downsample_ratio)
 
-                fgr, pha = engine.step(frame, downsample_ratio)
-                bg_f = bg_provider.next_frame()
-                comp = composite_frame(
+                fgr, pha = engine.step(matte_in, downsample_ratio)
+                bg_img = bg_provider.next_frame()
+                comp_pil = composite_frame(
                     src_rgb_u8=frame,
                     fgr_hw3=fgr,
                     pha_hw1=pha,
-                    bg_hw3=bg_f,
+                    bg_source=bg_img,
                     white_despill=options.white_despill,
                     edge_tightness=options.edge_tightness,
+                    return_pil=True,
                 )
-                enc_proc.stdin.write(comp.tobytes())
+                assert isinstance(comp_pil, Image.Image)
+                if not _put_with_stop(write_q, comp_pil.tobytes()):
+                    break
                 frames_done += 1
 
                 now = time.monotonic()
-                if not options.quiet and (now - last_log >= 2.0):
+                if now - last_log >= 2.0:
                     elapsed = max(now - t0, 1e-6)
                     cur_fps = frames_done / elapsed
-                    if info.frame_count_est > 0:
-                        pct = min(99, int(frames_done * 100 / info.frame_count_est))
-                        eta = max(0.0, (info.frame_count_est - frames_done) / max(cur_fps, 0.1))
-                        print(
-                            f"\r[studio-backdrop] {input_path.name}: {pct:3d}% "
-                            f"({frames_done}/{info.frame_count_est} frames, "
-                            f"{cur_fps:.1f} fps, ETA {eta:.0f}s)",
-                            end="",
-                            file=sys.stderr,
-                            flush=True,
+                    pct = (
+                        min(99.9, round(frames_done * 100.0 / info.frame_count_est, 1))
+                        if info.frame_count_est > 0
+                        else 0.0
+                    )
+                    eta = (
+                        round(
+                            max(0.0, (info.frame_count_est - frames_done) / max(cur_fps, 0.05)),
+                            1,
                         )
-                    else:
-                        print(
-                            f"\r[studio-backdrop] {input_path.name}: "
-                            f"{frames_done} frames ({cur_fps:.1f} fps)",
-                            end="",
-                            file=sys.stderr,
-                            flush=True,
-                        )
+                        if info.frame_count_est > 0
+                        else None
+                    )
+                    _write_progress_atomic(
+                        progress_path,
+                        {
+                            "status": "running",
+                            "video": input_path.name,
+                            "video_index": batch_index,
+                            "videos_total": batch_total,
+                            "background": resolved_bg.label,
+                            "speed": options.speed,
+                            "width": info.width,
+                            "height": info.height,
+                            "matte_width": matte_w,
+                            "matte_height": matte_h,
+                            "video_encoder": enc_name,
+                            "audio_mode": audio_mode,
+                            "frames_done": frames_done,
+                            "frames_total_est": info.frame_count_est,
+                            "percent": pct,
+                            "render_fps": round(cur_fps, 2),
+                            "elapsed_sec": round(elapsed, 1),
+                            "eta_sec": eta,
+                        },
+                    )
+                    if not options.quiet:
+                        if info.frame_count_est > 0 and eta is not None:
+                            print(
+                                f"\r[studio-backdrop] {input_path.name}: {pct:5.1f}% "
+                                f"({frames_done}/{info.frame_count_est} frames, "
+                                f"{cur_fps:.2f} fps, ETA {eta:.0f}s)",
+                                end="",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"\r[studio-backdrop] {input_path.name}: "
+                                f"{frames_done} frames ({cur_fps:.2f} fps)",
+                                end="",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                     last_log = now
 
-            enc_proc.stdin.close()
+            # Signal writer to flush and close encoder stdin
+            try:
+                write_q.put(None, timeout=5.0)
+            except queue.Full:
+                stop_event.set()
+                _drain_queue(write_q)
+                write_q.put(None)
+
+            reader_t.join(timeout=10.0)
+            writer_t.join(timeout=30.0)
+
             dec_stderr = dec_proc.stderr.read().decode(errors="replace") if dec_proc.stderr else ""
             enc_stderr = enc_proc.stderr.read().decode(errors="replace") if enc_proc.stderr else ""
             for pipe in (dec_proc.stdout, dec_proc.stderr, enc_proc.stderr):
@@ -271,6 +436,8 @@ def render_single_video(
             if not options.quiet:
                 print("", file=sys.stderr, flush=True)
 
+            if worker_errors:
+                raise worker_errors[0]
             if dec_rc != 0:
                 raise RuntimeError(f"FFmpeg decode failed (rc={dec_rc}): {dec_stderr.strip()}")
             if enc_rc != 0:
@@ -280,6 +447,30 @@ def render_single_video(
 
         tmp_output.replace(output_path)
         elapsed = max(time.monotonic() - t0, 1e-6)
+        render_fps = round(frames_done / elapsed, 2)
+        _write_progress_atomic(
+            progress_path,
+            {
+                "status": "video_done",
+                "video": input_path.name,
+                "video_index": batch_index,
+                "videos_total": batch_total,
+                "background": resolved_bg.label,
+                "speed": options.speed,
+                "width": info.width,
+                "height": info.height,
+                "matte_width": matte_w,
+                "matte_height": matte_h,
+                "video_encoder": enc_name,
+                "audio_mode": audio_mode,
+                "frames_done": frames_done,
+                "frames_total_est": frames_done,
+                "percent": 100.0,
+                "render_fps": render_fps,
+                "elapsed_sec": round(elapsed, 2),
+                "eta_sec": 0.0,
+            },
+        )
         return VideoRenderResult(
             input_path=str(input_path),
             output_path=str(output_path),
@@ -287,21 +478,33 @@ def render_single_video(
             background=resolved_bg.label,
             width=info.width,
             height=info.height,
+            matte_width=matte_w,
+            matte_height=matte_h,
             fps=round(info.fps, 3),
             frames_processed=frames_done,
             elapsed_sec=round(elapsed, 2),
-            render_fps=round(frames_done / elapsed, 2),
+            render_fps=render_fps,
             audio_mode=audio_mode,
             video_encoder=enc_name,
         )
     except Exception as exc:
+        stop_event.set()
+        _drain_queue(read_q)
+        _drain_queue(write_q)
         for proc in (dec_proc, enc_proc):
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2)
-                except Exception:
-                    pass
+            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
         if tmp_output.exists():
             tmp_output.unlink(missing_ok=True)
         return VideoRenderResult(
@@ -311,6 +514,8 @@ def render_single_video(
             background=resolved_bg.label,
             width=info.width,
             height=info.height,
+            matte_width=matte_w,
+            matte_height=matte_h,
             fps=round(info.fps, 3),
             frames_processed=frames_done,
             elapsed_sec=round(time.monotonic() - t0, 2),
@@ -329,7 +534,6 @@ def render_batch(
     """Process one or many videos (or whole folders) with error isolation & summary report."""
     resolved_bg = resolve_background(options.background)
 
-    # Determine output directory when omitted
     single_file_output: Optional[Path] = None
     if output_dir is None:
         if len(inputs) == 1 and inputs[0].expanduser().is_dir():
@@ -358,9 +562,11 @@ def render_batch(
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    progress_path = out_dir / PROGRESS_FILENAME
 
     matte_cfg = MatteConfig(
         speed=options.speed,
+        matte_max_side=options.matte_max_side,
         threads=options.threads,
         white_despill=options.white_despill,
         edge_tightness=options.edge_tightness,
@@ -375,7 +581,6 @@ def render_batch(
     batch_t0 = time.monotonic()
     results: list[VideoRenderResult] = []
 
-    # Anchor base root if single directory input + recursive so subfolders stay organized
     base_root = (
         inputs[0].expanduser().resolve()
         if (len(inputs) == 1 and inputs[0].expanduser().is_dir() and recursive)
@@ -406,14 +611,23 @@ def render_batch(
             options=options,
             ffmpeg_bin=ffmpeg_bin,
             video_enc_args=video_enc_args,
+            progress_path=progress_path,
+            batch_index=idx,
+            batch_total=len(videos),
         )
         results.append(res)
 
         if not options.quiet:
             if res.status == "rendered":
+                matte_note = (
+                    f", matte={res.matte_width}x{res.matte_height}"
+                    if (res.matte_width != res.width or res.matte_height != res.height)
+                    else ""
+                )
                 print(
                     f"[studio-backdrop]   Done in {res.elapsed_sec}s "
-                    f"({res.render_fps} fps, audio={res.audio_mode}, encoder={res.video_encoder})",
+                    f"({res.render_fps} fps, {res.width}x{res.height}{matte_note}, "
+                    f"audio={res.audio_mode}, encoder={res.video_encoder})",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -430,25 +644,41 @@ def render_batch(
                     flush=True,
                 )
 
+    total_elapsed = round(time.monotonic() - batch_t0, 2)
     summary = {
         "background": resolved_bg.label,
         "background_path": str(resolved_bg.path),
         "output_dir": str(out_dir),
         "speed": options.speed,
+        "matte_max_side": options.matte_max_side,
         "total": len(results),
         "rendered": sum(1 for r in results if r.status == "rendered"),
         "skipped": sum(1 for r in results if r.status == "skipped"),
         "errors": sum(1 for r in results if r.status == "error"),
-        "total_elapsed_sec": round(time.monotonic() - batch_t0, 2),
+        "total_elapsed_sec": total_elapsed,
         "items": [asdict(r) for r in results],
     }
 
-    # Write batch manifest when processing into a directory
+    _write_progress_atomic(
+        progress_path,
+        {
+            "status": "completed" if summary["errors"] == 0 else "completed_with_errors",
+            "videos_total": len(results),
+            "rendered": summary["rendered"],
+            "skipped": summary["skipped"],
+            "errors": summary["errors"],
+            "percent": 100.0,
+            "elapsed_sec": total_elapsed,
+            "eta_sec": 0.0,
+        },
+    )
+
     if single_file_output is None:
         report_path = out_dir / "batch_report.json"
         report_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
         summary["report_path"] = str(report_path)
 
+    summary["progress_path"] = str(progress_path)
     return summary
 
 
@@ -474,24 +704,30 @@ def generate_preview(
         input_path = vids[0]
 
     info = probe_video(input_path)
-    ts = timestamp_sec if timestamp_sec is not None else min(max(info.duration * 0.2, 0.5), max(info.duration - 0.5, 0.0))
+    ts = (
+        timestamp_sec
+        if timestamp_sec is not None
+        else min(max(info.duration * 0.2, 0.5), max(info.duration - 0.5, 0.0))
+    )
 
     frames = extract_sample_frames(input_path, info, timestamp_sec=ts, count=5)
     matte_cfg = MatteConfig(
         speed=opts.speed,
+        matte_max_side=opts.matte_max_side,
         threads=opts.threads,
         white_despill=opts.white_despill,
         edge_tightness=opts.edge_tightness,
     )
     engine = RVMMattingEngine(matte_cfg, quiet=opts.quiet)
-    dsr = engine.config.downsample_ratio_for(info.width, info.height)
+    matte_w, matte_h = engine.config.matte_dimensions_for(info.width, info.height)
+    dsr = engine.config.downsample_ratio_for(matte_w, matte_h)
 
-    # Warm up recurrent state across the sampled sequence; use the final frame
     fgr = pha = None
     for idx, frame in enumerate(frames):
+        matte_in = engine.prepare_matte_input(frame, matte_w, matte_h)
         if idx == 0:
-            engine.warmup_on_frame(frame, dsr)
-        fgr, pha = engine.step(frame, dsr)
+            engine.warmup_on_frame(matte_in, dsr)
+        fgr, pha = engine.step(matte_in, dsr)
 
     assert fgr is not None and pha is not None
     target_frame = frames[-1]
@@ -503,10 +739,8 @@ def generate_preview(
         if not presets:
             raise RuntimeError("No bundled presets found in assets/backgrounds/presets.json.")
 
-        # Render 2x3 labeled contact sheet (+ original thumbnail optional or all 6 presets)
         cols = 3
         rows = (len(presets) + cols - 1) // cols
-        # Keep tile crisp yet manageable (~640px wide per tile)
         tile_w = min(640, info.width)
         tile_h = max(1, int(round(tile_w * (info.height / info.width))))
 
@@ -514,7 +748,7 @@ def generate_preview(
         draw = ImageDraw.Draw(sheet)
 
         for idx, preset in enumerate(presets):
-            bg_f = prepare_static_background(
+            bg_img = prepare_static_background_pil(
                 preset.path,
                 info.width,
                 info.height,
@@ -522,15 +756,17 @@ def generate_preview(
                 brightness=opts.bg_brightness,
                 zoom=opts.bg_zoom,
             )
-            comp = composite_frame(
+            comp_pil = composite_frame(
                 target_frame,
                 fgr,
                 pha,
-                bg_f,
+                bg_img,
                 white_despill=opts.white_despill,
                 edge_tightness=opts.edge_tightness,
+                return_pil=True,
             )
-            tile = Image.fromarray(comp).resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+            assert isinstance(comp_pil, Image.Image)
+            tile = comp_pil.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
             x = (idx % cols) * tile_w
             y = (idx // cols) * tile_h
             sheet.paste(tile, (x, y))
@@ -548,19 +784,20 @@ def generate_preview(
             "output_path": str(output_path),
         }
 
-    # Single-background side-by-side Before | After preview
     resolved_bg = resolve_background(background)
     if resolved_bg.is_video:
         bg_info = probe_video(resolved_bg.path)
         bg_frames = extract_sample_frames(resolved_bg.path, bg_info, timestamp_sec=0.0, count=1)
-        bg_img = Image.fromarray(bg_frames[0])
-        from .presets import style_background_pil
-        bg_f = style_background_pil(
-            bg_img, info.width, info.height,
-            blur=opts.bg_blur, brightness=opts.bg_brightness, zoom=opts.bg_zoom,
+        bg_img = style_background_pil_image(
+            Image.fromarray(bg_frames[0]),
+            info.width,
+            info.height,
+            blur=opts.bg_blur,
+            brightness=opts.bg_brightness,
+            zoom=opts.bg_zoom,
         )
     else:
-        bg_f = prepare_static_background(
+        bg_img = prepare_static_background_pil(
             resolved_bg.path,
             info.width,
             info.height,
@@ -569,20 +806,21 @@ def generate_preview(
             zoom=opts.bg_zoom,
         )
 
-    comp = composite_frame(
+    comp_pil = composite_frame(
         target_frame,
         fgr,
         pha,
-        bg_f,
+        bg_img,
         white_despill=opts.white_despill,
         edge_tightness=opts.edge_tightness,
+        return_pil=True,
     )
+    assert isinstance(comp_pil, Image.Image)
 
-    # Side-by-side Before | After scaled cleanly to <= 960px per panel
     panel_w = min(960, info.width)
     panel_h = max(1, int(round(panel_w * (info.height / info.width))))
     before_img = Image.fromarray(target_frame).resize((panel_w, panel_h), Image.Resampling.LANCZOS)
-    after_img = Image.fromarray(comp).resize((panel_w, panel_h), Image.Resampling.LANCZOS)
+    after_img = comp_pil.resize((panel_w, panel_h), Image.Resampling.LANCZOS)
 
     canvas = Image.new("RGB", (panel_w * 2 + 6, panel_h), (24, 24, 30))
     canvas.paste(before_img, (0, 0))

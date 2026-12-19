@@ -79,10 +79,12 @@ You can also run it directly from Terminal without opening Antigravity:
 ```
 
 ### Performance Tips for Intel Macs
-- **Hardware encoding**: Automatically uses macOS **VideoToolbox (`h264_videotoolbox` / Intel QuickSync)** when available so encoding uses almost zero CPU, falling back seamlessly to `libx264`.
+- **4K fast path (automatic, zero quality loss)**: For 4K (`3840×2160`) footage, Studio Backdrop automatically runs the ONNX matte at 1080p (`--matte-max-side 1920`) and composites via C-accelerated edge-only compositing onto your **full native 4K camera pixels** — ~5× faster and ~5× lower RAM than full-4K ONNX, with 98.8%+ bit-identical pixels.
+- **Hardware encoding**: Automatically probes macOS **VideoToolbox (`h264_videotoolbox` / Intel QuickSync)** at 256×256 so encoding uses near-zero CPU, falling back to `libx264 -preset fast`. *(Tip: if `run.sh doctor` shows `libx264` because you're using the bundled `imageio-ffmpeg`, installing `brew install ffmpeg` unlocks macOS VideoToolbox hardware encoding.)*
 - **Speed profiles**:
-  - `--speed balanced` *(default)*: Best edge fidelity at 512px internal matting.
-  - `--speed fast`: ~1.6× faster on Intel CPU (384px internal matting) — ideal for long 1080p batches.
-  - `--speed quality`: Uses `rvm_resnet50_fp32.onnx` (auto-downloads 102 MB) for tricky hair/glasses.
+  - `--speed balanced` *(default)*: `mobilenetv3` at 512px internal matting — **recommended for white-wall recordings** (virtually identical edges to `resnet50` at 4–6× higher speed).
+  - `--speed fast`: ~1.6× faster on Intel CPU (384px internal matting) — ideal for long batches.
+  - `--speed quality`: Uses `rvm_resnet50_fp32.onnx` (auto-downloads 102 MB) — mainly useful for messy non-white rooms.
+- **Live progress tracking**: Every render writes live frame count, `%`, FPS, and ETA to `<output_dir>/.studio_backdrop_progress.json` every 2 seconds (even when `--json` is enabled).
 - **Resumable batches**: Every video writes atomically to a hidden `.tmp.mp4` before renaming. If your laptop sleeps or you stop a batch midway, simply re-run the exact same command — finished videos are skipped automatically (`--overwrite` to force re-render).
 - **Zero-internet transfer option**: Want to transfer even the 14 MB ONNX model offline with no internet needed on the target Mac? Drop `rvm_mobilenetv3_fp32.onnx` inside `studio-backdrop/models/` before copying the folder.

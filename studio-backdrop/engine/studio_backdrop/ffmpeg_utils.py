@@ -283,17 +283,18 @@ def _probe_with_ffmpeg(ffmpeg_bin: str, video_path: Path) -> VideoInfo:
 
 
 def choose_video_encoder(ffmpeg_bin: str, prefer_hw: bool = True, crf: int = 19) -> list[str]:
-    """Choose best H.264 encoder (macOS VideoToolbox when working, else libx264)."""
+    """Choose best H.264 encoder (macOS VideoToolbox when working, else fast libx264)."""
     if prefer_hw and os.uname().sysname == "Darwin":
-        # Quick 1-frame probe to confirm VideoToolbox works in this ffmpeg build
+        # Probe at 256x256 (Intel QuickSync VideoToolbox rejects tiny 64x64 test frames!)
         probe_cmd = [
             ffmpeg_bin,
             "-v", "error",
             "-f", "lavfi",
-            "-i", "color=c=black:s=64x64:d=0.05",
+            "-i", "color=c=black:s=256x256:d=0.05",
             "-frames:v", "1",
             "-c:v", "h264_videotoolbox",
             "-q:v", "68",
+            "-allow_sw", "1",
             "-pix_fmt", "yuv420p",
             "-f", "null",
             "-",
@@ -309,13 +310,13 @@ def choose_video_encoder(ffmpeg_bin: str, prefer_hw: bool = True, crf: int = 19)
                 "-pix_fmt", "yuv420p",
             ]
 
-    # Software libx264 (universal, rock-solid quality)
+    # Software libx264 (`-preset fast` cuts CPU overhead ~2x vs `medium` at identical CRF quality)
     x264_probe = subprocess.run(
         [
             ffmpeg_bin, "-v", "error",
-            "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.05",
+            "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.05",
             "-frames:v", "1",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
             "-f", "null", "-",
         ],
         capture_output=True,
@@ -324,7 +325,7 @@ def choose_video_encoder(ffmpeg_bin: str, prefer_hw: bool = True, crf: int = 19)
     if x264_probe.returncode == 0:
         return [
             "-c:v", "libx264",
-            "-preset", "medium",
+            "-preset", "fast",
             "-crf", str(crf),
             "-pix_fmt", "yuv420p",
         ]
