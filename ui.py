@@ -77,6 +77,7 @@ CACHE_ROOT = Path.home() / ".cache" / "studio-backdrop" / "ui"
 UPLOADS_DIR = CACHE_ROOT / "uploads"
 PREVIEWS_DIR = CACHE_ROOT / "previews"
 GDRIVE_CACHE_DIR = CACHE_ROOT / "gdrive"
+PID_FILE = CACHE_ROOT / "server.pid"
 
 PROGRESS_RE = re.compile(
     r":\s*(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\s+frames,\s*(\d+(?:\.\d+)?)\s*fps(?:,\s*ETA\s*(\d+)s)?\)"
@@ -719,47 +720,51 @@ class AppState:
         self.allow_path(resolved_bg.path)
 
         video_str = str(video_spec)
-        if is_gdrive_url(video_str):
-            stream_source, dinfo = self._get_gdrive_stream_or_local(video_str)
-            cache_id = f"gdrive:{dinfo.file_id}"
-            try:
-                info = probe_video(stream_source)
-            except Exception:
-                # Re-resolve fresh download URL if signed token expired
-                dinfo = resolve_gdrive_link(video_str)
-                with self.lock:
-                    self.gdrive_info_cache[video_str] = dinfo
-                stream_source = dinfo.download_url
-                info = probe_video(stream_source)
+        is_drive = is_gdrive_url(video_str)
+        if is_drive:
+            fid = extract_gdrive_file_id(video_str)
+            cache_id = f"gdrive:{fid}"
         else:
             video_path = Path(video_str).expanduser().resolve()
             self.allow_path(video_path)
-            stream_source = video_path
             cache_id = str(video_path)
-            info = probe_video(video_path)
 
         pct = max(0.0, min(98.0, float(timestamp_pct)))
-        ts_sec = (
-            min(max(info.duration * (pct / 100.0), 0.1), max(info.duration - 0.2, 0.0))
-            if info.duration > 0
-            else 0.0
-        )
-        # Bucket timestamp to nearest 0.25s for cache hits when dragging sliders
-        ts_bucket = int(round(ts_sec * 4))
+        pct_bucket = int(round(pct))
         matte_speed = "balanced" if speed == "quality" else speed
-        cache_key = (cache_id, ts_bucket, matte_speed)
+        cache_key = (cache_id, pct_bucket, matte_speed)
 
+        # Check in-memory matte cache FIRST (before calling probe_video or touching Drive/FFmpeg!)
+        # so switching between any of the 9 backgrounds or dragging sliders takes ~150ms.
         with self.preview_lock:
             cached = self.matte_cache.get(cache_key)
             if cached is not None:
                 self.matte_cache.move_to_end(cache_key)
-                target_frame, fgr, pha, w, h, cached_ts = cached
+                target_frame, fgr, pha, w, h, cached_ts, cached_dur, cached_before_path = cached
             else:
+                if is_drive:
+                    stream_source, dinfo = self._get_gdrive_stream_or_local(video_str)
+                    try:
+                        info = probe_video(stream_source)
+                    except Exception:
+                        dinfo = resolve_gdrive_link(video_str)
+                        with self.lock:
+                            self.gdrive_info_cache[video_str] = dinfo
+                        stream_source = dinfo.download_url
+                        info = probe_video(stream_source)
+                else:
+                    stream_source = Path(video_str).expanduser().resolve()
+                    info = probe_video(stream_source)
+
+                ts_sec = (
+                    min(max(info.duration * (pct / 100.0), 0.1), max(info.duration - 0.2, 0.0))
+                    if info.duration > 0
+                    else 0.0
+                )
                 try:
                     frames = extract_sample_frames(stream_source, info, timestamp_sec=ts_sec, count=4)
                 except Exception:
-                    if is_gdrive_url(video_str):
-                        # Fallback: download to cache locally if remote seeking fails
+                    if is_drive:
                         clean_name = sanitize_drive_filename(dinfo.filename, dinfo.file_id)
                         cached_local = GDRIVE_CACHE_DIR / f"{dinfo.file_id[:12]}_{clean_name}"
                         downloaded, _ = download_gdrive_file(video_str, cached_local, quiet=True)
@@ -768,6 +773,7 @@ class AppState:
                         frames = extract_sample_frames(downloaded, info, timestamp_sec=ts_sec, count=4)
                     else:
                         raise
+
                 engine = self.preview_engines.get(matte_speed)
                 if engine is None:
                     engine = RVMMattingEngine(
@@ -786,8 +792,27 @@ class AppState:
                     fgr, pha = engine.step(m_in, dsr)
                 assert fgr is not None and pha is not None
                 target_frame = frames[-1]
-                w, h, cached_ts = info.width, info.height, ts_sec
-                self.matte_cache[cache_key] = (target_frame, fgr, pha, w, h, cached_ts)
+                w, h, cached_ts, cached_dur = info.width, info.height, ts_sec, info.duration
+
+                # Save BEFORE frame once per cached matte so switching presets doesn't re-encode it
+                out_w = min(1280, w)
+                out_h = max(2, int(round(out_w * (h / float(w)))))
+                before_token = uuid.uuid4().hex[:10]
+                cached_before_path = PREVIEWS_DIR / f"before_{before_token}.jpg"
+                Image.fromarray(target_frame, mode="RGB").resize(
+                    (out_w, out_h), Image.Resampling.LANCZOS
+                ).save(cached_before_path, format="JPEG", quality=88)
+
+                self.matte_cache[cache_key] = (
+                    target_frame,
+                    fgr,
+                    pha,
+                    w,
+                    h,
+                    cached_ts,
+                    cached_dur,
+                    cached_before_path,
+                )
                 while len(self.matte_cache) > 5:
                     self.matte_cache.popitem(last=False)
 
@@ -826,24 +851,29 @@ class AppState:
         )
         assert isinstance(comp_pil, Image.Image)
 
-        # Save clean <=1280px before/after JPEGs for snappy browser split-slider
         out_w = min(1280, w)
         out_h = max(2, int(round(out_w * (h / float(w)))))
-        token = uuid.uuid4().hex[:10]
-        before_path = PREVIEWS_DIR / f"before_{token}.jpg"
-        after_path = PREVIEWS_DIR / f"after_{token}.jpg"
+        # Re-create before image if cache cleanup ever evicted it
+        before_path = cached_before_path
+        if not before_path.is_file():
+            Image.fromarray(target_frame, mode="RGB").resize(
+                (out_w, out_h), Image.Resampling.LANCZOS
+            ).save(before_path, format="JPEG", quality=88)
 
-        Image.fromarray(target_frame, mode="RGB").resize(
-            (out_w, out_h), Image.Resampling.LANCZOS
-        ).save(before_path, format="JPEG", quality=88)
+        token = uuid.uuid4().hex[:10]
+        after_path = PREVIEWS_DIR / f"after_{token}.jpg"
         comp_pil.resize((out_w, out_h), Image.Resampling.LANCZOS).save(
             after_path, format="JPEG", quality=88
         )
 
-        # Keep preview dir tidy (delete oldest previews beyond 30)
-        old_files = sorted(PREVIEWS_DIR.glob("*.jpg"), key=lambda p: p.stat().st_mtime)
-        for stale in old_files[:-30]:
+        # Keep preview dir tidy (never delete active cached before_path)
+        old_files = sorted(PREVIEWS_DIR.glob("after_*.jpg"), key=lambda p: p.stat().st_mtime)
+        for stale in old_files[:-25]:
             stale.unlink(missing_ok=True)
+        old_befores = sorted(PREVIEWS_DIR.glob("before_*.jpg"), key=lambda p: p.stat().st_mtime)
+        for stale in old_befores[:-10]:
+            if stale != before_path:
+                stale.unlink(missing_ok=True)
 
         return {
             "before_url": f"/api/media?path={urllib.parse.quote(str(before_path))}",
@@ -851,7 +881,7 @@ class AppState:
             "width": w,
             "height": h,
             "timestamp_sec": round(cached_ts, 2),
-            "duration": round(info.duration, 2),
+            "duration": round(cached_dur, 2),
             "background": resolved_bg.label,
             "effective_blur": round(eff_blur, 2),
             "effective_brightness": round(eff_bright, 2),
@@ -1281,12 +1311,15 @@ def make_handler(state: AppState, shutdown_fn=None):
 
         def _send_json(self, data: Any, status: int = 200) -> None:
             body = json.dumps(data).encode("utf-8")
+            self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
+            self.wfile.flush()
 
         def _send_bytes(
             self,
@@ -1295,12 +1328,15 @@ def make_handler(state: AppState, shutdown_fn=None):
             status: int = 200,
             cache_control: str = "no-cache",
         ) -> None:
+            self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", cache_control)
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
+            self.wfile.flush()
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or 0)
@@ -1447,10 +1483,12 @@ def make_handler(state: AppState, shutdown_fn=None):
                     start, end, status = 0, size - 1, HTTPStatus.OK
 
             length = end - start + 1
+            self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(length))
+            self.send_header("Connection", "close")
             if status == HTTPStatus.PARTIAL_CONTENT:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             if download:
@@ -1749,14 +1787,21 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     port = _find_open_port(args.host, args.port)
     state = AppState()
-    server_holder: list[ThreadingHTTPServer] = []
+    PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
 
     def _trigger_shutdown() -> None:
-        if server_holder:
-            server_holder[0].shutdown()
+        # Cancel any active render/auth child process groups cleanly, then exit immediately
+        with state.lock:
+            job_ids = list(state.jobs.keys())
+        for jid in job_ids:
+            state.cancel_job(jid)
+        state.cancel_modal_setup()
+        state.cancel_gdrive_setup()
+        PID_FILE.unlink(missing_ok=True)
+        os._exit(0)
 
     server = ThreadingHTTPServer((args.host, port), make_handler(state, shutdown_fn=_trigger_shutdown))
-    server_holder.append(server)
     server.daemon_threads = True
     actual_port = server.server_address[1]
     url = f"http://{args.host}:{actual_port}"
@@ -1772,6 +1817,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     except KeyboardInterrupt:
         print("\nShutting down Studio Backdrop UI.", flush=True)
     finally:
+        PID_FILE.unlink(missing_ok=True)
         server.server_close()
     return 0
 

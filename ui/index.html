@@ -532,10 +532,27 @@
       align-items: center;
       justify-content: center;
       gap: 8px;
-      color: #9ca3af;
+      color: #e5e7eb;
       text-align: center;
       padding: 24px;
       font-size: 13.5px;
+      background: rgba(15, 23, 42, 0.56);
+      backdrop-filter: blur(2px);
+      z-index: 2;
+    }
+    .preview-error-banner {
+      position: absolute;
+      left: 14px;
+      right: 14px;
+      bottom: 14px;
+      z-index: 6;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: rgba(220, 38, 38, 0.94);
+      color: #fff;
+      font-size: 12.5px;
+      font-weight: 550;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
     }
     .preview-img {
       position: absolute;
@@ -723,7 +740,7 @@
     <div class="status-pills">
       <button type="button" class="pill clickable" id="modalPill" title="Click to connect or manage Modal GPU account"><span class="dot"></span>Checking Modal...</button>
       <span class="pill" id="localPill"><span class="dot"></span>Checking Local...</span>
-      <button type="button" class="btn-sm" id="quitAppBtn" title="Stop the local Studio Backdrop background server">Quit</button>
+      <button type="button" class="btn-sm btn-danger" id="quitAppBtn" title="Stop the local Studio Backdrop server cleanly">Quit App</button>
     </div>
   </header>
 
@@ -786,13 +803,14 @@
         </div>
 
         <div class="preview-stage" id="previewStage">
+          <img id="emptyBgImg" class="preview-img" alt="Selected background preview" style="object-fit:cover;opacity:0.9;" />
           <div class="preview-empty" id="previewEmpty">
             <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
               <rect x="2" y="4" width="20" height="16" rx="3"></rect>
               <polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"></polygon>
             </svg>
-            <div><strong>Select a video</strong> on the left to preview any real-photo background in 2 seconds.</div>
-            <div style="font-size:12px;opacity:0.8;">Drag the split handle left &amp; right to inspect hair edges before rendering.</div>
+            <div id="previewEmptyTitle"><strong>Select a video</strong> on the left to preview yourself in this room.</div>
+            <div style="font-size:12px;opacity:0.9;">Drag the split handle left &amp; right to inspect hair edges before rendering.</div>
           </div>
 
           <img id="afterImg" class="preview-img hidden" alt="After background replacement" />
@@ -803,6 +821,7 @@
           <div class="split-handle hidden" id="splitHandle" title="Drag to compare Before / After">&#x2194;</div>
           <span class="stage-badge left hidden" id="beforeBadge">ORIGINAL</span>
           <span class="stage-badge right hidden" id="afterBadge">STUDIO BACKDROP</span>
+          <div class="preview-error-banner hidden" id="previewErrorBanner"></div>
 
           <div class="stage-loading" id="stageLoading">
             <div class="loader-pill"><span class="spinner"></span><span id="loadingLabel">Updating preview...</span></div>
@@ -989,6 +1008,8 @@
       splitPct: 50,
       previewTimer: null,
       previewSeq: 0,
+      previewAbort: null,
+      lastBeforeUrl: null,
       activeJobId: null,
       pollTimer: null,
       modalPollTimer: null,
@@ -1092,37 +1113,56 @@
 
     function renderPresetGrid() {
       const grid = $("presetGrid");
-      grid.innerHTML = "";
-      for (const p of state.presets) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "preset-tile" + (!state.customBg && state.selectedPreset === p.id ? " selected" : "");
-        btn.title = `${p.title} — ${p.description}`;
-        btn.innerHTML = `
-          <img src="${p.thumb_url}" alt="${p.title}" loading="lazy" />
-          <div class="preset-check">&#10003;</div>
-          <div class="preset-label">${p.title}</div>
-        `;
-        btn.addEventListener("click", () => {
-          state.customBg = null;
-          state.selectedPreset = p.id;
-          state.bgBlur = null;
-          state.bgBrightness = null;
-          renderPresetGrid();
-          syncSlidersToPreset();
-          schedulePreview(60);
-        });
-        grid.appendChild(btn);
+      // Build tiles once so clicking never tears down the DOM mid-click in Safari/Chrome
+      if (!grid.children.length) {
+        for (const p of state.presets) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.dataset.presetId = p.id;
+          btn.className = "preset-tile";
+          btn.title = `${p.title} — ${p.description}`;
+          btn.innerHTML = `
+            <img src="${p.thumb_url}" alt="${p.title}" loading="lazy" />
+            <div class="preset-check">&#10003;</div>
+            <div class="preset-label">${p.title}</div>
+          `;
+          btn.addEventListener("click", () => {
+            state.customBg = null;
+            state.selectedPreset = p.id;
+            state.bgBlur = null;
+            state.bgBrightness = null;
+            // Ensure new background is clearly visible if user had dragged split all the way right
+            if (state.splitPct > 82) applySplit(50);
+            renderPresetGrid();
+            syncSlidersToPreset();
+            schedulePreview(30);
+          });
+          grid.appendChild(btn);
+        }
       }
 
+      for (const btn of grid.querySelectorAll(".preset-tile")) {
+        const active = !state.customBg && state.selectedPreset === btn.dataset.presetId;
+        btn.classList.toggle("selected", active);
+      }
+
+      const emptyImg = $("emptyBgImg");
       if (state.customBg) {
         $("customBgPill").classList.remove("hidden");
         $("customBgName").textContent = `Custom: ${state.customBg.name}`;
         $("presetDesc").textContent = "Using your custom background file. Adjust Lens Bokeh or Brightness on the right if desired.";
+        if (!state.customBg.is_video && state.customBg.preview_url) {
+          emptyImg.src = state.customBg.preview_url;
+        }
+        $("previewEmptyTitle").innerHTML = `<strong>Select a video</strong> on the left to preview yourself with <strong>${state.customBg.name}</strong>.`;
       } else {
         $("customBgPill").classList.add("hidden");
         const cur = currentPresetObj();
         $("presetDesc").textContent = cur ? `${cur.title} — ${cur.description}` : "";
+        if (cur) {
+          emptyImg.src = cur.thumb_url;
+          $("previewEmptyTitle").innerHTML = `<strong>Select a video</strong> on the left to preview yourself in <strong>${cur.title}</strong>.`;
+        }
       }
     }
 
@@ -1233,13 +1273,16 @@
 
     function resetPreviewEmpty() {
       $("previewEmpty").classList.remove("hidden");
+      $("emptyBgImg").classList.remove("hidden");
+      $("previewErrorBanner").classList.add("hidden");
+      state.lastBeforeUrl = null;
       for (const id of ["afterImg", "beforeWrap", "splitDivider", "splitHandle", "beforeBadge", "afterBadge"]) {
         $(id).classList.add("hidden");
       }
       $("previewMeta").textContent = "";
     }
 
-    function schedulePreview(delayMs = 140) {
+    function schedulePreview(delayMs = 100) {
       if (state.activeVideoIdx < 0 || !state.videos[state.activeVideoIdx]) return;
       clearTimeout(state.previewTimer);
       state.previewTimer = setTimeout(runPreview, delayMs);
@@ -1249,13 +1292,21 @@
       const vid = state.videos[state.activeVideoIdx];
       if (!vid) return;
       const seq = ++state.previewSeq;
-      $("loadingLabel").textContent = "Generating preview...";
+      if (state.previewAbort) {
+        try { state.previewAbort.abort(); } catch (_) {}
+      }
+      const controller = new AbortController();
+      state.previewAbort = controller;
+
+      $("previewErrorBanner").classList.add("hidden");
+      $("loadingLabel").textContent = "Updating preview...";
       $("stageLoading").classList.add("show");
 
       try {
         const res = await fetch("/api/preview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
           body: JSON.stringify({
             video_path: vid.path,
             background: currentBgSpec(),
@@ -1270,13 +1321,16 @@
         if (seq !== state.previewSeq) return;
         if (!res.ok) throw new Error(data.error || "Preview failed");
 
-        await Promise.all([
-          loadImage($("beforeImg"), data.before_url),
-          loadImage($("afterImg"), data.after_url),
-        ]);
+        const loads = [loadImage($("afterImg"), data.after_url)];
+        if (state.lastBeforeUrl !== data.before_url) {
+          loads.push(loadImage($("beforeImg"), data.before_url));
+        }
+        await Promise.all(loads);
         if (seq !== state.previewSeq) return;
+        state.lastBeforeUrl = data.before_url;
 
         $("previewEmpty").classList.add("hidden");
+        $("emptyBgImg").classList.add("hidden");
         for (const id of ["afterImg", "beforeWrap", "splitDivider", "splitHandle", "beforeBadge", "afterBadge"]) {
           $(id).classList.remove("hidden");
         }
@@ -1284,8 +1338,12 @@
         $("previewMeta").textContent = `${vid.name} @ ${fmtDuration(data.timestamp_sec)} • Bokeh ${data.effective_blur}`;
         applySplit(state.splitPct);
       } catch (err) {
+        if (err && err.name === "AbortError") return;
         if (seq === state.previewSeq) {
-          $("previewMeta").textContent = `Preview error: ${err.message}`;
+          const banner = $("previewErrorBanner");
+          banner.textContent = `Preview failed: ${err.message}`;
+          banner.classList.remove("hidden");
+          $("previewMeta").textContent = "Preview error";
         }
       } finally {
         if (seq === state.previewSeq) {

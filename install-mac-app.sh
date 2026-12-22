@@ -26,7 +26,7 @@ TMP_BUILD="$(mktemp -d)"
 APPLESCRIPT_TMP="${TMP_BUILD}/launcher.applescript"
 cat > "${APPLESCRIPT_TMP}" <<'APPLESCRIPT'
 set launcherPath to POSIX path of (path to resource "launcher.sh")
-do shell script (quoted form of launcherPath)
+do shell script (quoted form of launcherPath) & " >/dev/null 2>&1 &"
 APPLESCRIPT
 
 if command -v osacompile >/dev/null 2>&1 && osacompile -o "${APP_DIR}" "${APPLESCRIPT_TMP}" >/dev/null 2>&1; then
@@ -94,7 +94,7 @@ if curl -sSf --noproxy '*' --max-time 1 "${URL}/api/status" >/dev/null 2>&1; the
   exit 0
 fi
 
-# Start local UI server silently in background (detached from stdout/stderr/stdin)
+# Start local UI server cleanly detached in background (no hung Dock icon)
 mkdir -p "$(dirname "${LOG_FILE}")"
 nohup "${APP_ROOT}/start-ui.sh" --port "${PORT}" --no-browser >>"${LOG_FILE}" 2>&1 </dev/null &
 
