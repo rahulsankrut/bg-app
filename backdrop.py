@@ -227,7 +227,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         .apt_install("ffmpeg")
         .pip_install(
-            "onnxruntime-gpu==1.20.1",
+            "onnxruntime-gpu==1.20.2",
             "numpy==1.26.4",
             "pillow==11.3.0",
             "imageio-ffmpeg==0.6.0",
