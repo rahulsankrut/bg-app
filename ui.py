@@ -53,6 +53,14 @@ from studio_backdrop.ffmpeg_utils import (  # noqa: E402
     find_ffmpeg,
     probe_video,
 )
+from studio_backdrop.gdrive import (  # noqa: E402
+    DriveFileInfo,
+    download_gdrive_file,
+    extract_gdrive_file_id,
+    is_gdrive_url,
+    resolve_gdrive_link,
+    sanitize_drive_filename,
+)
 from studio_backdrop.matte import MatteConfig, RVMMattingEngine, composite_frame  # noqa: E402
 from studio_backdrop.pipeline import discover_videos  # noqa: E402
 from studio_backdrop.presets import (  # noqa: E402
@@ -68,11 +76,71 @@ from studio_backdrop.presets import (  # noqa: E402
 CACHE_ROOT = Path.home() / ".cache" / "studio-backdrop" / "ui"
 UPLOADS_DIR = CACHE_ROOT / "uploads"
 PREVIEWS_DIR = CACHE_ROOT / "previews"
+GDRIVE_CACHE_DIR = CACHE_ROOT / "gdrive"
 
 PROGRESS_RE = re.compile(
     r":\s*(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\s+frames,\s*(\d+(?:\.\d+)?)\s*fps(?:,\s*ETA\s*(\d+)s)?\)"
 )
+GDRIVE_DL_RE = re.compile(r"\[gdrive\]\s+Downloading\s+.*?:\s*(\d+)%")
 MODAL_URL_RE = re.compile(r"https://(?:www\.)?modal\.com/\S+")
+ANY_URL_RE = re.compile(r"https?://\S+")
+
+
+def _find_rclone() -> Optional[str]:
+    for cand in (
+        shutil.which("rclone"),
+        "/opt/homebrew/bin/rclone",
+        "/usr/local/bin/rclone",
+        str(Path.home() / ".local/bin/rclone"),
+    ):
+        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _detect_gdrive_desktop_dir() -> Optional[Path]:
+    """Detect macOS Google Drive for Desktop 'My Drive' mount if installed."""
+    cloud = Path.home() / "Library" / "CloudStorage"
+    if cloud.is_dir():
+        for entry in sorted(cloud.iterdir()):
+            if entry.is_dir() and entry.name.startswith("GoogleDrive-"):
+                my_drive = entry / "My Drive"
+                if my_drive.is_dir():
+                    return my_drive / "Studio Backdrop"
+    legacy = Path.home() / "Google Drive" / "My Drive"
+    if legacy.is_dir():
+        return legacy / "Studio Backdrop"
+    return None
+
+
+def _detect_rclone_gdrive_remote() -> Optional[str]:
+    """Return the first rclone Google Drive remote name (e.g. 'studio-backdrop-gdrive:')."""
+    rclone_bin = _find_rclone()
+    if not rclone_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [rclone_bin, "listremotes", "--long"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        preferred = None
+        first_drive = None
+        for line in res.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[1].lower() == "drive":
+                remote = parts[0]
+                if "studio-backdrop" in remote.lower() or remote.lower() == "gdrive:":
+                    preferred = remote
+                if first_drive is None:
+                    first_drive = remote
+        return preferred or first_drive
+    except Exception:
+        return None
 
 
 def _find_uvx() -> Optional[str]:
@@ -208,6 +276,9 @@ class JobItemState:
     input_path: str
     input_name: str
     output_path: str = ""
+    source_type: str = "local"  # "local" | "gdrive"
+    gdrive_output_url: Optional[str] = None
+    gdrive_uploaded: bool = False
     status: str = "queued"  # queued | running | done | error | cancelled
     phase: str = "Queued"
     percent: float = 0.0
@@ -228,6 +299,8 @@ class RenderJob:
     edge_tightness: float
     overwrite: bool
     output_dir: Optional[str]
+    upload_to_gdrive: bool = False
+    gdrive_folder: str = "Studio Backdrop"
     items: list[JobItemState] = field(default_factory=list)
     status: str = "queued"  # queued | running | completed | cancelled | error
     phase: str = "Starting..."
@@ -272,6 +345,9 @@ class RenderJob:
                         "input_path": it.input_path,
                         "input_name": it.input_name,
                         "output_path": it.output_path,
+                        "source_type": it.source_type,
+                        "gdrive_output_url": it.gdrive_output_url,
+                        "gdrive_uploaded": it.gdrive_uploaded,
                         "status": it.status,
                         "phase": it.phase,
                         "percent": round(it.percent, 1),
@@ -291,11 +367,14 @@ class AppState:
     def __init__(self) -> None:
         UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
         PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
+        GDRIVE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
         self.allowed_paths: set[Path] = set()
         self.jobs: dict[str, RenderJob] = {}
         self.preset_thumbs: dict[str, bytes] = {}
-        # LRU matte cache: (video_path, ts_key, speed) -> (frame_u8, fgr, pha, w, h, ts_sec)
+        # Cache resolved Google Drive links: share_url -> DriveFileInfo
+        self.gdrive_info_cache: dict[str, DriveFileInfo] = {}
+        # LRU matte cache: (video_key, ts_key, speed) -> (frame_u8, fgr, pha, w, h, ts_sec)
         self.matte_cache: OrderedDict[tuple[str, int, str], tuple] = OrderedDict()
         self.preview_engines: dict[str, RVMMattingEngine] = {}
         self.preview_lock = threading.Lock()
@@ -306,10 +385,167 @@ class AppState:
             "auth_url": None,
         }
         self._modal_proc: Optional[subprocess.Popen[str]] = None
+        self.gdrive_setup_lock = threading.Lock()
+        self.gdrive_setup_state: dict[str, Any] = {
+            "status": "idle",
+            "message": "",
+            "auth_url": None,
+        }
+        self._gdrive_proc: Optional[subprocess.Popen[str]] = None
 
         # Pre-allow all bundled background images
         for p in load_presets():
             self.allow_path(p.path)
+
+    def get_gdrive_setup_state(self) -> dict[str, Any]:
+        with self.gdrive_setup_lock:
+            snap = dict(self.gdrive_setup_state)
+        desktop_dir = _detect_gdrive_desktop_dir()
+        rclone_remote = _detect_rclone_gdrive_remote()
+        snap["rclone_available"] = _find_rclone() is not None
+        snap["rclone_remote"] = rclone_remote
+        snap["gdrive_desktop_dir"] = str(desktop_dir) if desktop_dir else None
+        snap["gdrive_upload_ready"] = (desktop_dir is not None) or (rclone_remote is not None)
+        return snap
+
+    def cancel_gdrive_setup(self) -> bool:
+        with self.gdrive_setup_lock:
+            proc = self._gdrive_proc
+            self.gdrive_setup_state["status"] = "cancelled"
+            self.gdrive_setup_state["message"] = "Google Drive sign-in cancelled."
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            return True
+        return False
+
+    def start_rclone_gdrive_auth(self) -> dict[str, Any]:
+        rclone_bin = _find_rclone()
+        if not rclone_bin:
+            raise RuntimeError(
+                "rclone is not installed yet. Install Google Drive for Desktop, OR run "
+                "`brew install rclone` once in Terminal to enable direct cloud upload."
+            )
+        with self.gdrive_setup_lock:
+            if self._gdrive_proc is not None and self._gdrive_proc.poll() is None:
+                return self.get_gdrive_setup_state()
+            self.gdrive_setup_state = {
+                "status": "running",
+                "message": "Opening Google Drive sign-in in your browser...",
+                "auth_url": None,
+            }
+
+        cmd = [rclone_bin, "config", "create", "studio-backdrop-gdrive", "drive"]
+
+        def _worker() -> None:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+                with self.gdrive_setup_lock:
+                    self._gdrive_proc = proc
+                assert proc.stdout is not None
+                last_line = ""
+                for raw in proc.stdout:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    last_line = line
+                    m = ANY_URL_RE.search(line)
+                    with self.gdrive_setup_lock:
+                        if m and ("127.0.0.1" in m.group(0) or "accounts.google.com" in m.group(0)):
+                            self.gdrive_setup_state["auth_url"] = m.group(0).rstrip(".,)")
+                            self.gdrive_setup_state["message"] = (
+                                "Approve Google Drive access in your browser..."
+                            )
+                rc = proc.wait()
+                with self.gdrive_setup_lock:
+                    self._gdrive_proc = None
+                    if self.gdrive_setup_state["status"] == "cancelled":
+                        return
+                    if rc == 0 and _detect_rclone_gdrive_remote():
+                        self.gdrive_setup_state["status"] = "connected"
+                        self.gdrive_setup_state["message"] = "Google Drive upload connected!"
+                    else:
+                        self.gdrive_setup_state["status"] = "error"
+                        self.gdrive_setup_state["message"] = last_line or f"rclone exited with code {rc}."
+            except Exception as exc:
+                with self.gdrive_setup_lock:
+                    self._gdrive_proc = None
+                    self.gdrive_setup_state["status"] = "error"
+                    self.gdrive_setup_state["message"] = str(exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return self.get_gdrive_setup_state()
+
+    def import_gdrive_video(self, raw_url: str) -> dict[str, Any]:
+        """Resolve a link-shared Google Drive video and probe metadata over HTTPS Range."""
+        dinfo = resolve_gdrive_link(raw_url)
+        clean_name = sanitize_drive_filename(dinfo.filename, dinfo.file_id)
+        with self.lock:
+            self.gdrive_info_cache[dinfo.share_url] = dinfo
+
+        # Check if already downloaded into local gdrive cache
+        cached_local = GDRIVE_CACHE_DIR / f"{dinfo.file_id[:12]}_{clean_name}"
+        if cached_local.is_file() and cached_local.stat().st_size > 1024:
+            self.allow_path(cached_local)
+            meta = _video_meta_dict(cached_local)
+            meta["path"] = dinfo.share_url
+            meta["local_cache_path"] = str(cached_local)
+            meta["source_type"] = "gdrive"
+            meta["name"] = clean_name
+            return meta
+
+        # Fast remote probe via HTTP Range (~1s, downloads only ~50KB-2MB!)
+        try:
+            vinfo = probe_video(dinfo.download_url)
+            return {
+                "path": dinfo.share_url,
+                "name": clean_name,
+                "source_type": "gdrive",
+                "width": vinfo.width,
+                "height": vinfo.height,
+                "fps": round(vinfo.fps, 2),
+                "duration": round(vinfo.duration, 2),
+                "frame_count_est": vinfo.frame_count_est,
+                "has_audio": vinfo.has_audio,
+                "audio_codec": vinfo.audio_codec,
+                "video_codec": vinfo.video_codec,
+                "size_mb": round(dinfo.content_length / 1e6, 1) if dinfo.content_length else 0.0,
+            }
+        except Exception:
+            # Fallback for non-faststart containers: download once to cache and probe locally
+            downloaded, _ = download_gdrive_file(dinfo.share_url, cached_local, quiet=True)
+            self.allow_path(downloaded)
+            meta = _video_meta_dict(downloaded)
+            meta["path"] = dinfo.share_url
+            meta["local_cache_path"] = str(downloaded)
+            meta["source_type"] = "gdrive"
+            meta["name"] = clean_name
+            return meta
+
+    def _get_gdrive_stream_or_local(self, share_url: str) -> tuple[str | Path, DriveFileInfo]:
+        with self.lock:
+            dinfo = self.gdrive_info_cache.get(share_url)
+        if dinfo is None:
+            dinfo = resolve_gdrive_link(share_url)
+            with self.lock:
+                self.gdrive_info_cache[share_url] = dinfo
+        clean_name = sanitize_drive_filename(dinfo.filename, dinfo.file_id)
+        cached_local = GDRIVE_CACHE_DIR / f"{dinfo.file_id[:12]}_{clean_name}"
+        if cached_local.is_file() and cached_local.stat().st_size > 1024:
+            return cached_local, dinfo
+        return dinfo.download_url, dinfo
 
     def get_modal_setup_state(self) -> dict[str, Any]:
         with self.modal_setup_lock:
@@ -443,7 +679,7 @@ class AppState:
         with self.lock:
             if rp in self.allowed_paths:
                 return True
-        for root in (UPLOADS_DIR.resolve(), PREVIEWS_DIR.resolve()):
+        for root in (UPLOADS_DIR.resolve(), PREVIEWS_DIR.resolve(), GDRIVE_CACHE_DIR.resolve()):
             try:
                 rp.relative_to(root)
                 return True
@@ -470,7 +706,7 @@ class AppState:
 
     def generate_split_preview(
         self,
-        video_path: Path,
+        video_spec: str | Path,
         background: str,
         timestamp_pct: float = 20.0,
         speed: str = "balanced",
@@ -479,11 +715,29 @@ class AppState:
         bg_zoom: Optional[float] = None,
         edge_tightness: float = 0.0,
     ) -> dict[str, Any]:
-        self.allow_path(video_path)
         resolved_bg = resolve_background(background)
         self.allow_path(resolved_bg.path)
 
-        info = probe_video(video_path)
+        video_str = str(video_spec)
+        if is_gdrive_url(video_str):
+            stream_source, dinfo = self._get_gdrive_stream_or_local(video_str)
+            cache_id = f"gdrive:{dinfo.file_id}"
+            try:
+                info = probe_video(stream_source)
+            except Exception:
+                # Re-resolve fresh download URL if signed token expired
+                dinfo = resolve_gdrive_link(video_str)
+                with self.lock:
+                    self.gdrive_info_cache[video_str] = dinfo
+                stream_source = dinfo.download_url
+                info = probe_video(stream_source)
+        else:
+            video_path = Path(video_str).expanduser().resolve()
+            self.allow_path(video_path)
+            stream_source = video_path
+            cache_id = str(video_path)
+            info = probe_video(video_path)
+
         pct = max(0.0, min(98.0, float(timestamp_pct)))
         ts_sec = (
             min(max(info.duration * (pct / 100.0), 0.1), max(info.duration - 0.2, 0.0))
@@ -493,7 +747,7 @@ class AppState:
         # Bucket timestamp to nearest 0.25s for cache hits when dragging sliders
         ts_bucket = int(round(ts_sec * 4))
         matte_speed = "balanced" if speed == "quality" else speed
-        cache_key = (str(video_path.resolve()), ts_bucket, matte_speed)
+        cache_key = (cache_id, ts_bucket, matte_speed)
 
         with self.preview_lock:
             cached = self.matte_cache.get(cache_key)
@@ -501,7 +755,19 @@ class AppState:
                 self.matte_cache.move_to_end(cache_key)
                 target_frame, fgr, pha, w, h, cached_ts = cached
             else:
-                frames = extract_sample_frames(video_path, info, timestamp_sec=ts_sec, count=4)
+                try:
+                    frames = extract_sample_frames(stream_source, info, timestamp_sec=ts_sec, count=4)
+                except Exception:
+                    if is_gdrive_url(video_str):
+                        # Fallback: download to cache locally if remote seeking fails
+                        clean_name = sanitize_drive_filename(dinfo.filename, dinfo.file_id)
+                        cached_local = GDRIVE_CACHE_DIR / f"{dinfo.file_id[:12]}_{clean_name}"
+                        downloaded, _ = download_gdrive_file(video_str, cached_local, quiet=True)
+                        self.allow_path(downloaded)
+                        info = probe_video(downloaded)
+                        frames = extract_sample_frames(downloaded, info, timestamp_sec=ts_sec, count=4)
+                    else:
+                        raise
                 engine = self.preview_engines.get(matte_speed)
                 if engine is None:
                     engine = RVMMattingEngine(
@@ -615,26 +881,69 @@ class AppState:
         bg_zoom = None if payload.get("bg_zoom") in (None, "", "auto") else float(payload["bg_zoom"])
         edge_tightness = float(payload.get("edge_tightness") or 0.0)
         overwrite = bool(payload.get("overwrite", True))
+        output_mode = str(payload.get("output_mode") or "default").lower()
         output_dir = str(payload.get("output_dir") or "").strip() or None
+        upload_to_gdrive = bool(payload.get("upload_to_gdrive", False))
+        gdrive_folder = str(payload.get("gdrive_folder") or "Studio Backdrop").strip() or "Studio Backdrop"
+
+        if output_mode == "gdrive_desktop":
+            desktop_dir = _detect_gdrive_desktop_dir()
+            if desktop_dir is None:
+                raise RuntimeError(
+                    "Google Drive for Desktop folder was not found on this Mac. "
+                    "Choose 'Google Drive Cloud (rclone)' or a custom folder."
+                )
+            output_dir = str(desktop_dir)
+        elif output_mode == "gdrive_rclone":
+            if not _detect_rclone_gdrive_remote():
+                raise RuntimeError("Connect Google Drive Upload first (click 'Upload to Drive').")
+            upload_to_gdrive = True
 
         items: list[JobItemState] = []
-        for vp_str in raw_videos:
-            vp = Path(vp_str).expanduser().resolve()
-            if not vp.is_file():
-                raise FileNotFoundError(f"Video not found: {vp}")
-            self.allow_path(vp)
-            if output_dir:
-                out_p = Path(output_dir).expanduser().resolve() / f"{vp.stem}_{resolved_bg.label}.mp4"
-            else:
-                out_p = vp.with_name(f"{vp.stem}_{resolved_bg.label}.mp4")
-            self.allow_path(out_p)
-            items.append(
-                JobItemState(
-                    input_path=str(vp),
-                    input_name=vp.name,
-                    output_path=str(out_p),
+        for entry in raw_videos:
+            vp_str = str(entry).strip()
+            if is_gdrive_url(vp_str):
+                with self.lock:
+                    dinfo = self.gdrive_info_cache.get(vp_str)
+                if dinfo is None:
+                    dinfo = resolve_gdrive_link(vp_str)
+                    with self.lock:
+                        self.gdrive_info_cache[vp_str] = dinfo
+                clean_name = sanitize_drive_filename(dinfo.filename, dinfo.file_id)
+                stem = Path(clean_name).stem
+                dest_dir = (
+                    Path(output_dir).expanduser().resolve()
+                    if output_dir
+                    else (Path.home() / "Downloads").resolve()
                 )
-            )
+                out_p = dest_dir / f"{stem}_{resolved_bg.label}.mp4"
+                self.allow_path(out_p)
+                items.append(
+                    JobItemState(
+                        input_path=dinfo.share_url,
+                        input_name=clean_name,
+                        output_path=str(out_p),
+                        source_type="gdrive",
+                    )
+                )
+            else:
+                vp = Path(vp_str).expanduser().resolve()
+                if not vp.is_file():
+                    raise FileNotFoundError(f"Video not found: {vp}")
+                self.allow_path(vp)
+                if output_dir:
+                    out_p = Path(output_dir).expanduser().resolve() / f"{vp.stem}_{resolved_bg.label}.mp4"
+                else:
+                    out_p = vp.with_name(f"{vp.stem}_{resolved_bg.label}.mp4")
+                self.allow_path(out_p)
+                items.append(
+                    JobItemState(
+                        input_path=str(vp),
+                        input_name=vp.name,
+                        output_path=str(out_p),
+                        source_type="local",
+                    )
+                )
 
         job = RenderJob(
             id=uuid.uuid4().hex[:10],
@@ -647,6 +956,8 @@ class AppState:
             edge_tightness=edge_tightness,
             overwrite=overwrite,
             output_dir=output_dir,
+            upload_to_gdrive=upload_to_gdrive,
+            gdrive_folder=gdrive_folder,
             items=items,
             status="running",
             phase="Starting render...",
@@ -730,12 +1041,51 @@ class AppState:
                 if job.bg_zoom is not None:
                     cmd += ["--bg-zoom", str(job.bg_zoom)]
             else:
+                local_input = item.input_path
+                if item.source_type == "gdrive":
+                    fid = extract_gdrive_file_id(item.input_path)
+                    cached_local = GDRIVE_CACHE_DIR / f"{fid[:12]}_{item.input_name}"
+                    if not (cached_local.is_file() and cached_local.stat().st_size > 1024):
+                        with job._lock:
+                            item.phase = "Downloading video from Google Drive..."
+                            job.phase = f"[{idx + 1}/{total}] {item.input_name}: {item.phase}"
+                        job.add_log(f"[gdrive] Downloading {item.input_name} for local render...")
+
+                        def _dl_cb(done_b: int, tot_b: int) -> None:
+                            if tot_b > 0:
+                                dl_pct = min(15.0, (done_b / tot_b) * 15.0)
+                                with job._lock:
+                                    item.percent = dl_pct
+                                    item.phase = (
+                                        f"Downloading from Drive {int(done_b * 100 / tot_b)}% "
+                                        f"({done_b / 1e6:.0f}/{tot_b / 1e6:.0f} MB)"
+                                    )
+                                    job.phase = f"[{idx + 1}/{total}] {item.input_name}: {item.phase}"
+
+                        try:
+                            downloaded, _ = download_gdrive_file(
+                                item.input_path, cached_local, progress_cb=_dl_cb, quiet=True
+                            )
+                            self.allow_path(downloaded)
+                            local_input = str(downloaded)
+                        except Exception as exc:
+                            errors += 1
+                            with job._lock:
+                                item.status = "error"
+                                item.phase = "Drive download failed"
+                                item.error = str(exc)
+                            job.add_log(f"ERROR: {exc}")
+                            continue
+                    else:
+                        local_input = str(cached_local)
+                        job.add_log(f"[gdrive] Using cached local copy: {cached_local.name}")
+
                 cmd = [
                     sys.executable,
                     "-m",
                     "studio_backdrop.cli",
                     "render",
-                    item.input_path,
+                    local_input,
                     "--bg",
                     job.background,
                     "--speed",
@@ -789,6 +1139,14 @@ class AppState:
                             item.eta_sec = eta_val
                             eta_txt = f" • ETA {eta_val}s" if eta_val is not None else ""
                             item.phase = f"Rendering {pct:.1f}% ({fps_val:.1f} fps{eta_txt})"
+                        elif "[modal] Pulling video directly from Google Drive" in line:
+                            item.percent = max(item.percent, 8.0)
+                            item.phase = "Modal L4 GPU pulling video from Google Drive..."
+                        elif GDRIVE_DL_RE.search(line):
+                            gm = GDRIVE_DL_RE.search(line)
+                            if gm:
+                                item.percent = max(item.percent, 8.0 + int(gm.group(1)) * 0.1)
+                                item.phase = f"Cloud pulling from Google Drive ({gm.group(1)}%)..."
                         elif "[modal] Uploading" in line:
                             item.percent = max(item.percent, 5.0)
                             item.phase = "Uploading video to Modal..."
@@ -813,10 +1171,14 @@ class AppState:
                         item.phase = "Cancelled"
                     elif rc == 0 and Path(item.output_path).is_file():
                         self.allow_path(Path(item.output_path))
-                        item.status = "done"
-                        item.percent = 100.0
+                        item.percent = 96.0 if job.upload_to_gdrive else 100.0
                         item.eta_sec = 0
-                        item.phase = "Complete"
+                        if job.upload_to_gdrive:
+                            item.phase = "Uploading finished MP4 to Google Drive..."
+                            job.phase = f"[{idx + 1}/{total}] {item.input_name}: {item.phase}"
+                        else:
+                            item.status = "done"
+                            item.phase = "Complete"
                     else:
                         errors += 1
                         item.status = "error"
@@ -826,6 +1188,55 @@ class AppState:
                     job.overall_percent = (
                         sum(it.percent for it in job.items) / max(total, 1)
                     )
+
+                # Optional post-render direct upload to Google Drive via rclone
+                if rc == 0 and not job.cancelled and job.upload_to_gdrive and Path(item.output_path).is_file():
+                    rclone_bin = _find_rclone()
+                    remote = _detect_rclone_gdrive_remote()
+                    if rclone_bin and remote:
+                        out_file = Path(item.output_path)
+                        remote_target = f"{remote}{job.gdrive_folder.strip('/')}/{out_file.name}"
+                        job.add_log(f"[gdrive] Uploading {out_file.name} -> {remote_target} ...")
+                        up = subprocess.run(
+                            [rclone_bin, "copyto", str(out_file), remote_target],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if up.returncode == 0:
+                            lnk = subprocess.run(
+                                [rclone_bin, "link", remote_target],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                            )
+                            drive_link = lnk.stdout.strip() if lnk.returncode == 0 else None
+                            with job._lock:
+                                item.gdrive_uploaded = True
+                                item.gdrive_output_url = drive_link
+                                item.status = "done"
+                                item.percent = 100.0
+                                item.phase = "Uploaded to Google Drive"
+                                job.overall_percent = (
+                                    sum(it.percent for it in job.items) / max(total, 1)
+                                )
+                            job.add_log(f"[gdrive] Uploaded -> {drive_link or remote_target}")
+                        else:
+                            err_msg = (up.stderr or up.stdout or "rclone upload failed").strip()
+                            job.add_log(f"[gdrive] Upload warning: {err_msg}")
+                            with job._lock:
+                                item.status = "done"
+                                item.percent = 100.0
+                                item.phase = "Rendered locally (Drive upload failed)"
+                                item.error = f"Drive upload failed: {err_msg}"
+                                job.overall_percent = (
+                                    sum(it.percent for it in job.items) / max(total, 1)
+                                )
+                    else:
+                        with job._lock:
+                            item.status = "done"
+                            item.percent = 100.0
+                            item.phase = "Complete (Drive remote not configured)"
             except Exception as exc:
                 errors += 1
                 with job._lock:
@@ -928,6 +1339,8 @@ def make_handler(state: AppState, shutdown_fn=None):
 
                 uv_bin = _find_uv()
                 modal_ok = _is_modal_configured() and uv_bin is not None
+                desktop_drive = _detect_gdrive_desktop_dir()
+                rclone_remote = _detect_rclone_gdrive_remote()
                 presets = load_presets()
                 self._send_json(
                     {
@@ -941,6 +1354,10 @@ def make_handler(state: AppState, shutdown_fn=None):
                         "modal_configured": modal_ok,
                         "default_backend": "modal" if modal_ok else "local",
                         "default_preset": get_default_preset_id(),
+                        "gdrive_desktop_dir": str(desktop_drive) if desktop_drive else None,
+                        "rclone_available": _find_rclone() is not None,
+                        "rclone_remote": rclone_remote,
+                        "gdrive_upload_ready": (desktop_drive is not None) or (rclone_remote is not None),
                         "presets": [
                             {
                                 "id": p.id,
@@ -969,6 +1386,10 @@ def make_handler(state: AppState, shutdown_fn=None):
 
             if path == "/api/modal/setup":
                 self._send_json(state.get_modal_setup_state())
+                return
+
+            if path == "/api/gdrive/setup":
+                self._send_json(state.get_gdrive_setup_state())
                 return
 
             if path.startswith("/api/jobs/"):
@@ -1086,6 +1507,35 @@ def make_handler(state: AppState, shutdown_fn=None):
                     self._send_json({"videos": videos})
                     return
 
+                if path == "/api/pick-output-folder":
+                    script = (
+                        'set folderPath to choose folder with prompt "Choose folder to save rendered videos"\n'
+                        'return POSIX path of folderPath'
+                    )
+                    chosen = _run_osascript_picker(script)
+                    self._send_json({"folder": str(chosen[0]) if chosen else None})
+                    return
+
+                if path == "/api/import-gdrive":
+                    body = self._read_json()
+                    url = str(body.get("url") or "").strip()
+                    if not url:
+                        self._send_json({"error": "Paste a Google Drive video link first."}, status=400)
+                        return
+                    meta = state.import_gdrive_video(url)
+                    self._send_json({"video": meta})
+                    return
+
+                if path == "/api/gdrive/connect":
+                    res = state.start_rclone_gdrive_auth()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/gdrive/cancel":
+                    state.cancel_gdrive_setup()
+                    self._send_json(state.get_gdrive_setup_state())
+                    return
+
                 if path == "/api/pick-background":
                     script = (
                         'set f to choose file with prompt "Choose a custom background image or video" '
@@ -1173,12 +1623,20 @@ def make_handler(state: AppState, shutdown_fn=None):
 
                 if path == "/api/preview":
                     body = self._read_json()
-                    vp = Path(body["video_path"]).expanduser().resolve()
-                    if not vp.is_file():
-                        self._send_json({"error": f"Video not found: {vp}"}, status=404)
+                    raw_v = str(body.get("video_path") or "").strip()
+                    if not raw_v:
+                        self._send_json({"error": "Missing video_path"}, status=400)
                         return
+                    if not is_gdrive_url(raw_v):
+                        vp = Path(raw_v).expanduser().resolve()
+                        if not vp.is_file():
+                            self._send_json({"error": f"Video not found: {vp}"}, status=404)
+                            return
+                        video_spec: str | Path = vp
+                    else:
+                        video_spec = raw_v
                     res = state.generate_split_preview(
-                        video_path=vp,
+                        video_spec=video_spec,
                         background=str(body.get("background") or get_default_preset_id()),
                         timestamp_pct=float(body.get("timestamp_pct", 20.0)),
                         speed=str(body.get("speed") or "balanced"),

@@ -23,7 +23,8 @@ After that, just press **`⌘ + Space` → type `Studio Backdrop`** (or drag `~/
 *(Alternatively, run `./start-ui.sh` in Terminal or double-click `Launch Studio Backdrop.command` in Finder.)*
 
 What you get in the browser (`http://127.0.0.1:8765`):
-- **Instant video selection**: Native macOS Finder file/folder picker (zero-copy even for multi-GB 4K videos) + drag-and-drop upload.
+- **Instant video selection + Google Drive links**: Native macOS Finder file/folder picker (zero-copy even for multi-GB 4K videos), drag-and-drop upload, **or paste any link-shared Google Drive URL** (`drive.google.com/file/d/...`). Previews stream only ~3 MB over HTTP Range, and **Modal L4 GPU** pulls the full video directly from Google Drive inside the cloud container!
+- **Save outputs back to Google Drive**: One-click output to auto-detected **Google Drive for Desktop** (`My Drive/Studio Backdrop`) or direct cloud upload via **`rclone`** (with an **Open in Google Drive** link right on the finished video card).
 - **Visual 3×3 real-photo gallery** + custom photo/video background picker.
 - **Interactive Before / After split preview** with live **Lens Bokeh**, **Brightness**, and **Edge Tightness** sliders (<150 ms updates on cached matte).
 - **1-Click Modal GPU setup right inside the UI**: Click **Link Modal GPU** (top-right) to sign in via Modal's browser flow or paste a Token ID/Secret — zero Terminal setup needed.

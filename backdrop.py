@@ -2,9 +2,9 @@
 # requires-python = ">=3.10,<3.14"
 # dependencies = ["modal==1.7.1"]
 # ///
-"""Run Studio Backdrop on a Modal L4 GPU:
+"""Run Studio Backdrop on a Modal L4 GPU (supports local files AND Google Drive links!):
 
-    uv run backdrop.py VIDEO [PRESET_OR_FILE] [--speed balanced] [--bg-blur 3.5]
+    uv run backdrop.py VIDEO_OR_GDRIVE_URL [PRESET_OR_FILE] [--speed balanced]
 """
 from __future__ import annotations
 
@@ -23,6 +23,15 @@ VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 
 
+def _is_gdrive(val: str) -> bool:
+    low = (val or "").strip().lower()
+    return (
+        "drive.google.com" in low
+        or "drive.usercontent.google.com" in low
+        or "docs.google.com/uc" in low
+    )
+
+
 def render(
     video: str,
     background: str,
@@ -34,7 +43,19 @@ def render(
     edge_tightness: float = 0.0,
     matte_max_side: int = 1920,
     crf: int = 19,
+    gdrive_source: Optional[str] = None,
 ) -> None:
+    if gdrive_source:
+        from studio_backdrop.gdrive import download_gdrive_file
+
+        print("[modal] Pulling video directly from Google Drive inside L4 container...", flush=True)
+        local_in, drive_info = download_gdrive_file(gdrive_source, Path("/tmp/gdrive_input.mp4"))
+        print(
+            f"[modal] Pulled {drive_info.filename} ({local_in.stat().st_size / 1e6:.1f} MB) from Google Drive.",
+            flush=True,
+        )
+        video = str(local_in)
+
     cmd = [
         sys.executable,
         "-m",
@@ -67,15 +88,23 @@ def render(
 
 def main(argv: Optional[list[str]] = None) -> int:
     plugin = Path(__file__).resolve().parent / "studio-backdrop"
+    engine_dir = plugin / "engine"
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+
     assets = plugin / "assets/backgrounds"
     catalog = json.loads((assets / "presets.json").read_text(encoding="utf-8"))
     presets = [item["id"] for item in catalog["presets"]]
     aliases = {k.lower(): v for k, v in (catalog.get("aliases") or {}).items()}
 
     parser = argparse.ArgumentParser(
-        description="Replace a video background on a Modal L4 GPU."
+        description="Replace a video background on a Modal L4 GPU (local file or Google Drive link)."
     )
-    parser.add_argument("video", type=Path, help="Input video file.")
+    parser.add_argument(
+        "video",
+        type=str,
+        help="Local video file path OR a link-shared Google Drive URL.",
+    )
     parser.add_argument(
         "background",
         nargs="?",
@@ -129,7 +158,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "--output",
         type=Path,
         default=None,
-        help="Optional explicit output .mp4 path (defaults to beside input video).",
+        help="Optional explicit output .mp4 path (defaults to beside input or ~/Downloads for Drive URLs).",
     )
     parser.add_argument(
         "--overwrite",
@@ -138,9 +167,28 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    video = args.video.expanduser().resolve()
-    if not video.is_file() or video.suffix.lower() not in VIDEO_EXTS:
-        parser.error("Choose an existing video: " + ", ".join(sorted(VIDEO_EXTS)))
+    gdrive_url: Optional[str] = None
+    video_path: Optional[Path] = None
+    stem_for_output = "video"
+
+    if _is_gdrive(args.video):
+        from studio_backdrop.gdrive import resolve_gdrive_link, sanitize_drive_filename
+
+        gdrive_url = args.video.strip()
+        print("[modal] Verifying Google Drive share link...", flush=True)
+        dinfo = resolve_gdrive_link(gdrive_url)
+        clean_name = sanitize_drive_filename(dinfo.filename, dinfo.file_id)
+        stem_for_output = Path(clean_name).stem
+        print(
+            f"[modal] Verified Google Drive file: {clean_name} "
+            f"({dinfo.content_length / 1e6:.1f} MB) — will pull directly inside Modal cloud!",
+            flush=True,
+        )
+    else:
+        video_path = Path(args.video).expanduser().resolve()
+        if not video_path.is_file() or video_path.suffix.lower() not in VIDEO_EXTS:
+            parser.error("Choose an existing video or a Google Drive link.")
+        stem_for_output = video_path.stem
 
     custom: Optional[Path] = None
     background = args.background
@@ -161,11 +209,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         label = custom.stem
         background = "/job/background" + custom.suffix.lower()
 
-    output = (
-        args.output.expanduser().resolve()
-        if args.output is not None
-        else video.with_name(f"{video.stem}_{label}.mp4")
-    )
+    if args.output is not None:
+        output = args.output.expanduser().resolve()
+    elif video_path is not None:
+        output = video_path.with_name(f"{stem_for_output}_{label}.mp4")
+    else:
+        output = (Path.home() / "Downloads" / f"{stem_for_output}_{label}.mp4").resolve()
+
     if output.exists() and not args.overwrite:
         parser.exit(1, f"Output already exists: {output} (pass --overwrite to replace)\n")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -207,17 +257,29 @@ def main(argv: Optional[list[str]] = None) -> int:
             serialized=True,
         )(render)
 
-        source = "/input" + video.suffix.lower()
-        print(f"[modal] Uploading {video.name} ({video.stat().st_size / 1e6:.1f} MB)...", flush=True)
-        with volume.batch_upload() as batch:
-            batch.put_file(video, source)
-            if custom:
+        source_in_vol = ""
+        if video_path is not None:
+            source_in_vol = "/input" + video_path.suffix.lower()
+            print(
+                f"[modal] Uploading {video_path.name} ({video_path.stat().st_size / 1e6:.1f} MB)...",
+                flush=True,
+            )
+            with volume.batch_upload() as batch:
+                batch.put_file(video_path, source_in_vol)
+                if custom:
+                    batch.put_file(custom, Path(background).name)
+        elif custom is not None:
+            print(f"[modal] Uploading custom background {custom.name}...", flush=True)
+            with volume.batch_upload() as batch:
                 batch.put_file(custom, Path(background).name)
 
-        print(f"[modal] Rendering on L4 GPU (preset={label}, speed={args.speed})...", flush=True)
+        print(
+            f"[modal] Rendering on L4 GPU (preset={label}, speed={args.speed})...",
+            flush=True,
+        )
         with app.run():
             worker.remote(
-                "/job" + source,
+                "/job" + source_in_vol if source_in_vol else "",
                 background,
                 volume,
                 speed=args.speed,
@@ -227,6 +289,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 edge_tightness=args.edge_tightness,
                 matte_max_side=args.matte_max_side,
                 crf=args.crf,
+                gdrive_source=gdrive_url,
             )
 
         print(f"[modal] Downloading rendered MP4 -> {output.name}...", flush=True)

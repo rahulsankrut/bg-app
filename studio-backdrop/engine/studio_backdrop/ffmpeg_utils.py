@@ -129,18 +129,27 @@ def _extract_rotation_from_stream(vstream: dict) -> int:
     return 0
 
 
-def probe_video(video_path: Path) -> VideoInfo:
-    """Inspect video metadata via ffmpeg (universal, works with imageio-ffmpeg too)."""
-    video_path = Path(video_path)
-    if not video_path.is_file():
-        raise FileNotFoundError(f"Video not found: {video_path}")
+def _is_remote_url(value: str | Path) -> bool:
+    s = str(value)
+    return s.startswith("http://") or s.startswith("https://")
+
+
+def probe_video(video_path: str | Path) -> VideoInfo:
+    """Inspect video metadata via ffmpeg (supports local files and remote HTTPS streams)."""
+    remote = _is_remote_url(video_path)
+    target_str = str(video_path)
+    target_path = Path(target_str) if not remote else Path("remote_video.mp4")
+
+    if not remote and not target_path.is_file():
+        raise FileNotFoundError(f"Video not found: {target_path}")
 
     try:
-        return _probe_with_ffmpeg(find_ffmpeg(), video_path)
+        return _probe_with_ffmpeg(find_ffmpeg(), target_str, target_path, remote=remote)
     except Exception:
-        ffprobe_bin = find_ffprobe()
-        if ffprobe_bin:
-            return _probe_with_ffprobe(ffprobe_bin, video_path)
+        if not remote:
+            ffprobe_bin = find_ffprobe()
+            if ffprobe_bin:
+                return _probe_with_ffprobe(ffprobe_bin, target_path)
         raise
 
 
@@ -217,13 +226,23 @@ def _probe_with_ffprobe(ffprobe_bin: str, video_path: Path) -> VideoInfo:
     )
 
 
-def _probe_with_ffmpeg(ffmpeg_bin: str, video_path: Path) -> VideoInfo:
-    """Fallback metadata probe when only imageio-ffmpeg is present (no ffprobe)."""
+def _probe_with_ffmpeg(
+    ffmpeg_bin: str,
+    target_str: str,
+    video_path: Path,
+    remote: bool = False,
+) -> VideoInfo:
+    """Metadata probe via `ffmpeg -i` (works without ffprobe and on remote HTTPS streams)."""
+    cmd = [ffmpeg_bin, "-hide_banner"]
+    if remote:
+        cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-rw_timeout", "15000000"]
+    cmd += ["-i", target_str]
     res = subprocess.run(
-        [ffmpeg_bin, "-hide_banner", "-i", str(video_path)],
+        cmd,
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     stderr = res.stderr
 
@@ -377,35 +396,37 @@ def choose_audio_args(info: VideoInfo) -> tuple[list[str], str]:
 
 
 def extract_sample_frames(
-    video_path: Path,
+    video_path: str | Path,
     info: VideoInfo,
     timestamp_sec: float,
     count: int = 5,
 ) -> list[np.ndarray]:
     """Extract `count` consecutive RGB24 frames ending near `timestamp_sec`.
 
-    Pulling a short run of frames lets RVM warm up its recurrent temporal state
-    so single-frame previews match full-video render quality.
+    Supports both local video files and remote HTTPS streams (via HTTP Range seeking).
     """
     ffmpeg_bin = find_ffmpeg()
+    remote = _is_remote_url(video_path)
     pre_roll = max(0.0, timestamp_sec - (count / max(info.fps, 1.0)))
 
-    cmd = [
-        ffmpeg_bin,
-        "-v", "error",
-        "-ss", f"{pre_roll:.3f}",
-        "-i", str(video_path),
-        "-vf", f"scale={info.width}:{info.height}:flags=lanczos",
-        "-frames:v", str(count),
-        "-f", "rawvideo",
-        "-pix_fmt", "rgb24",
-        "pipe:1",
-    ]
-    res = subprocess.run(cmd, capture_output=True, check=False)
+    def _build_cmd(seek_sec: float) -> list[str]:
+        c = [ffmpeg_bin, "-v", "error"]
+        if remote:
+            c += ["-reconnect", "1", "-reconnect_streamed", "1", "-rw_timeout", "20000000"]
+        c += [
+            "-ss", f"{seek_sec:.3f}",
+            "-i", str(video_path),
+            "-vf", f"scale={info.width}:{info.height}:flags=lanczos",
+            "-frames:v", str(count),
+            "-f", "rawvideo",
+            "-pix_fmt", "rgb24",
+            "pipe:1",
+        ]
+        return c
+
+    res = subprocess.run(_build_cmd(pre_roll), capture_output=True, check=False, timeout=45)
     if res.returncode != 0 or not res.stdout:
-        # Retry from 0.0s in case video is shorter than timestamp_sec
-        cmd[4] = "0.000"
-        res = subprocess.run(cmd, capture_output=True, check=False)
+        res = subprocess.run(_build_cmd(0.0), capture_output=True, check=False, timeout=45)
         if res.returncode != 0 or not res.stdout:
             raise RuntimeError(
                 f"Failed to extract preview frame from {video_path}: "

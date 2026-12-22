@@ -11,6 +11,12 @@ from pathlib import Path
 import numpy as np
 
 from studio_backdrop.ffmpeg_utils import find_ffmpeg, probe_video
+from studio_backdrop.gdrive import (
+    extract_gdrive_file_id,
+    is_gdrive_url,
+    parse_confirm_form_url,
+    sanitize_drive_filename,
+)
 from studio_backdrop.matte import composite_frame
 from studio_backdrop.pipeline import RenderOptions, generate_preview, render_batch
 from studio_backdrop.presets import load_presets, resolve_background
@@ -149,6 +155,42 @@ class TestEndToEndBatchAndAudioIntegrity(unittest.TestCase):
             prev = generate_preview(raw_dir, preview_path, all_presets=True, options=opts)
             self.assertTrue(Path(prev["output_path"]).is_file())
             self.assertEqual(len(prev["presets_rendered"]), 9)
+
+
+class TestGoogleDriveHelpers(unittest.TestCase):
+    def test_extract_file_ids_across_url_variants(self) -> None:
+        fid = "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        self.assertTrue(is_gdrive_url(f"https://drive.google.com/file/d/{fid}/view?usp=sharing"))
+        self.assertEqual(extract_gdrive_file_id(f"https://drive.google.com/file/d/{fid}/view?usp=drive_link"), fid)
+        self.assertEqual(extract_gdrive_file_id(f"https://drive.google.com/open?id={fid}"), fid)
+        self.assertEqual(extract_gdrive_file_id(f"https://drive.usercontent.google.com/download?id={fid}&export=download"), fid)
+        self.assertEqual(extract_gdrive_file_id(fid), fid)
+        with self.assertRaises(ValueError):
+            extract_gdrive_file_id("https://example.com/not-drive")
+
+    def test_parse_large_file_virus_scan_confirm_form(self) -> None:
+        fid = "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        sample_html = f'''
+        <html><body>
+        <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+          <input type="hidden" name="id" value="{fid}">
+          <input type="hidden" name="export" value="download">
+          <input type="hidden" name="confirm" value="t">
+          <input type="hidden" name="uuid" value="abc-123-uuid">
+        </form>
+        </body></html>
+        '''
+        url = parse_confirm_form_url(sample_html, fid)
+        self.assertIsNotNone(url)
+        assert url is not None
+        self.assertIn("https://drive.usercontent.google.com/download?", url)
+        self.assertIn(f"id={fid}", url)
+        self.assertIn("uuid=abc-123-uuid", url)
+        self.assertIn("confirm=t", url)
+
+    def test_sanitize_drive_filename(self) -> None:
+        self.assertEqual(sanitize_drive_filename("Stockmarket 2 (4K).mov", "abc123456789"), "Stockmarket_2_4K_.mov")
+        self.assertEqual(sanitize_drive_filename("raw_clip", "abc123456789"), "raw_clip.mp4")
 
 
 if __name__ == "__main__":

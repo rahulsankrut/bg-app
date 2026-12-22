@@ -240,6 +240,75 @@
     .btn-danger:hover:not(:disabled) { background: #fee2e2; border-color: #fca5a5; }
     .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
 
+    .gdrive-row {
+      display: flex;
+      gap: 7px;
+      margin-top: 10px;
+    }
+    .gdrive-row input {
+      flex: 1;
+      min-width: 0;
+      font-size: 12.5px;
+      padding: 7px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      background: var(--surface);
+      color: var(--text);
+      outline: none;
+    }
+    .gdrive-row input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+    .src-badge {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+    .output-strip {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .output-chips {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .chip {
+      font-size: 12px;
+      font-weight: 550;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .chip.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .chip.drive-ok.active {
+      border-color: #a7f3d0;
+      background: var(--green-soft);
+      color: var(--green);
+    }
+
     /* Dropzone */
     .dropzone {
       border: 1.5px dashed var(--border-strong);
@@ -679,6 +748,11 @@
           <input type="file" id="fileInput" accept=".mp4,.mov,.mkv,.m4v,.webm,.avi,video/*" multiple class="hidden" />
         </div>
 
+        <div class="gdrive-row">
+          <input type="url" id="gdriveUrlInput" placeholder="Or paste Google Drive video link (Anyone with the link)..." />
+          <button type="button" class="btn-sm" id="addGdriveBtn">Add Link</button>
+        </div>
+
         <div id="uploadNotice" class="muted hidden" style="margin-top:8px;"></div>
         <div class="video-list" id="videoList"></div>
       </section>
@@ -793,6 +867,18 @@
           </div>
           <button type="button" class="btn-primary btn-sm" id="openModalSetupBtn" style="padding:8px 14px;font-size:12.5px;">Connect Modal Account</button>
         </div>
+
+        <div class="output-strip">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="muted" style="font-weight:600;color:var(--text);">Save Output:</span>
+            <div class="output-chips">
+              <button type="button" class="chip active" id="outDefaultChip">Beside Original</button>
+              <button type="button" class="chip drive-ok" id="outGdriveChip">Google Drive</button>
+              <button type="button" class="chip" id="outCustomChip">Custom Folder...</button>
+            </div>
+          </div>
+          <span class="muted" id="outputDestLabel" style="font-size:11.5px;"></span>
+        </div>
       </section>
 
       <!-- Render Progress & Finished Videos -->
@@ -815,6 +901,38 @@
       </section>
     </div>
   </main>
+
+  <!-- Google Drive Upload Setup Dialog -->
+  <div class="modal-backdrop hidden" id="gdriveDialogBackdrop" role="dialog" aria-modal="true" aria-labelledby="gdriveDialogTitle">
+    <div class="modal-dialog">
+      <div class="card-header" style="margin-bottom:8px;">
+        <div class="card-title" id="gdriveDialogTitle" style="font-size:16px;">Save Outputs to Google Drive</div>
+        <button type="button" class="icon-btn" id="closeGdriveDialogBtn" title="Close">&times;</button>
+      </div>
+      <div class="muted" style="line-height:1.5;">
+        Choose either option to send rendered videos straight into your Google Drive:
+      </div>
+
+      <div class="setup-hint" style="background:var(--surface-subtle);border-color:var(--border);color:var(--text);margin-top:12px;">
+        <strong>Option 1 (Easiest): Google Drive for Desktop</strong>
+        <div class="muted" style="margin-top:3px;">Install Google Drive for Desktop on your Mac — Studio Backdrop automatically detects <code>My Drive/Studio Backdrop</code> with zero extra sign-in.</div>
+      </div>
+
+      <div class="divider-text">OR DIRECT CLOUD UPLOAD</div>
+
+      <div class="muted" id="rcloneDesc" style="line-height:1.45;">
+        Connect your Google Drive directly via <code>rclone</code> so outputs upload automatically and give you a clickable <strong>Open in Google Drive</strong> link.
+      </div>
+      <div style="margin-top:12px;display:flex;gap:8px;align-items:center;">
+        <button type="button" class="btn-primary" id="gdriveBrowserAuthBtn" style="flex:1;">Connect Google Drive (Browser Sign-In)</button>
+        <button type="button" class="btn-danger hidden" id="gdriveAuthCancelBtn">Cancel</button>
+      </div>
+      <div id="gdriveAuthStatus" class="setup-hint hidden" style="margin-top:12px;"></div>
+      <div style="margin-top:14px;display:flex;justify-content:flex-end;">
+        <button type="button" id="gdriveCloseFooterBtn">Close</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Modal Account Link Dialog -->
   <div class="modal-backdrop hidden" id="modalDialogBackdrop" role="dialog" aria-modal="true" aria-labelledby="modalDialogTitle">
@@ -874,6 +992,9 @@
       activeJobId: null,
       pollTimer: null,
       modalPollTimer: null,
+      gdrivePollTimer: null,
+      outputMode: "default", // "default" | "gdrive_desktop" | "gdrive_rclone" | "custom"
+      customOutputDir: null,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -928,9 +1049,45 @@
 
       renderPresetGrid();
       syncBackendUI();
+      syncOutputUI();
       syncSlidersToPreset();
       setupSplitDrag();
       bindEvents();
+    }
+
+    function syncOutputUI() {
+      const st = state.status || {};
+      const gChip = $("outGdriveChip");
+      const dChip = $("outDefaultChip");
+      const cChip = $("outCustomChip");
+      const lbl = $("outputDestLabel");
+
+      const hasDesktop = Boolean(st.gdrive_desktop_dir);
+      const hasRclone = Boolean(st.rclone_remote);
+
+      if (hasDesktop) {
+        gChip.textContent = "Google Drive (Auto-Sync)";
+      } else if (hasRclone) {
+        gChip.textContent = "Upload to Google Drive";
+      } else {
+        gChip.textContent = "+ Save to Google Drive";
+      }
+
+      dChip.classList.toggle("active", state.outputMode === "default");
+      gChip.classList.toggle("active", state.outputMode === "gdrive_desktop" || state.outputMode === "gdrive_rclone");
+      cChip.classList.toggle("active", state.outputMode === "custom");
+
+      if (state.outputMode === "gdrive_desktop" && st.gdrive_desktop_dir) {
+        lbl.textContent = "My Drive / Studio Backdrop";
+      } else if (state.outputMode === "gdrive_rclone" && st.rclone_remote) {
+        lbl.textContent = `Uploads to Google Drive / Studio Backdrop`;
+      } else if (state.outputMode === "custom" && state.customOutputDir) {
+        const parts = state.customOutputDir.split("/").filter(Boolean);
+        lbl.textContent = `Folder: ${parts.slice(-2).join("/")}`;
+      } else {
+        const hasDriveIn = state.videos.some((v) => v.source_type === "gdrive");
+        lbl.textContent = hasDriveIn ? "~/Downloads (for Drive links)" : "Same folder as original";
+      }
     }
 
     function renderPresetGrid() {
@@ -1025,6 +1182,7 @@
       renderVideoList();
       setSlidersEnabled(state.videos.length > 0);
       updateRenderButton();
+      syncOutputUI();
       schedulePreview(50);
     }
 
@@ -1038,9 +1196,10 @@
         el.className = "video-item" + (idx === state.activeVideoIdx ? " active" : "");
         const resTag = v.height >= 2160 ? "4K" : `${v.height}p`;
         const audTag = v.has_audio ? `${(v.audio_codec || "audio").toUpperCase()} copy` : "No audio";
+        const srcBadge = v.source_type === "gdrive" ? `<span class="src-badge">DRIVE</span>` : "";
         el.innerHTML = `
           <div class="video-info">
-            <div class="video-name" title="${v.path}">${v.name}</div>
+            <div class="video-name" title="${v.path}">${srcBadge}${v.name}</div>
             <div class="video-meta">${resTag} (${v.width}&times;${v.height}) &bull; ${fmtDuration(v.duration)} &bull; ${v.fps} fps &bull; ${v.size_mb} MB &bull; ${audTag}</div>
           </div>
           <button class="icon-btn" title="Remove">&times;</button>
@@ -1230,6 +1389,9 @@
             bg_blur: state.bgBlur,
             bg_brightness: state.bgBrightness,
             edge_tightness: state.edgeTightness,
+            output_mode: state.outputMode,
+            output_dir: state.outputMode === "custom" ? state.customOutputDir : null,
+            upload_to_gdrive: state.outputMode === "gdrive_rclone",
             overwrite: true,
           }),
         });
@@ -1305,13 +1467,22 @@
         const alreadyHasVideo = Boolean(card.querySelector("video"));
 
         if (item.status === "done" && !alreadyHasVideo) {
+          const driveBtn = item.gdrive_output_url
+            ? `<a class="btn btn-sm" style="border-color:#a7f3d0;background:var(--green-soft);color:var(--green);" href="${item.gdrive_output_url}" target="_blank" rel="noopener">Open in Google Drive &#8599;</a>`
+            : "";
+          const savedMsg = item.gdrive_uploaded
+            ? "Uploaded to Google Drive &bull; Audio untouched (-c:a copy)"
+            : (state.outputMode === "gdrive_desktop"
+                ? "Saved to Google Drive folder &bull; Audio untouched (-c:a copy)"
+                : "Saved &bull; Audio untouched (-c:a copy)");
           card.innerHTML = `
             <div class="result-head">
               <div>
                 <div style="font-size:13px;font-weight:650;">${item.output_path.split("/").pop()}</div>
-                <div class="muted" style="color:var(--green);">Saved &bull; Audio untouched (-c:a copy)</div>
+                <div class="muted" style="color:var(--green);">${savedMsg}</div>
               </div>
-              <div style="display:flex;gap:8px;">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                ${driveBtn}
                 ${state.status && state.status.is_macos ? `<button class="btn-sm reveal-btn">Reveal in Finder</button>` : ""}
                 <a class="btn btn-sm" href="/api/media?path=${encodedOut}&download=1" download>Download MP4</a>
               </div>
@@ -1352,6 +1523,62 @@
         modalPill.innerHTML = `<span class="dot"></span>Link Modal GPU`;
       }
       syncBackendUI();
+      syncOutputUI();
+    }
+
+    function openGdriveDialog() {
+      $("gdriveDialogBackdrop").classList.remove("hidden");
+      $("gdriveAuthStatus").classList.add("hidden");
+      const st = state.status || {};
+      if (!st.rclone_available) {
+        $("gdriveBrowserAuthBtn").disabled = true;
+        $("rcloneDesc").innerHTML = `Install <code>rclone</code> once in Terminal (<code>brew install rclone</code>) then reload to enable 1-click Google Drive cloud upload — or use Option 1 above.`;
+      } else {
+        $("gdriveBrowserAuthBtn").disabled = false;
+      }
+    }
+
+    function closeGdriveDialog() {
+      $("gdriveDialogBackdrop").classList.add("hidden");
+      clearInterval(state.gdrivePollTimer);
+    }
+
+    function renderGdriveSetupStatus(info) {
+      const box = $("gdriveAuthStatus");
+      box.classList.remove("hidden");
+      const linkHtml = info.auth_url
+        ? `<div style="margin-top:6px;"><a href="${info.auth_url}" target="_blank" rel="noopener" style="color:var(--accent);font-weight:650;">Open Google Sign-In Page &rarr;</a></div>`
+        : "";
+      if (info.status === "connected" || info.rclone_remote) {
+        box.style.background = "var(--green-soft)";
+        box.style.borderColor = "#a7f3d0";
+        box.style.color = "var(--green)";
+        box.innerHTML = `<strong>Connected!</strong> ${info.message || "Google Drive upload ready."}`;
+        $("gdriveBrowserAuthBtn").disabled = false;
+        $("gdriveAuthCancelBtn").classList.add("hidden");
+        clearInterval(state.gdrivePollTimer);
+        state.outputMode = "gdrive_rclone";
+        refreshStatusOnly();
+      } else if (info.status === "error") {
+        box.style.background = "var(--red-soft)";
+        box.style.borderColor = "#fecaca";
+        box.style.color = "var(--red)";
+        box.innerHTML = `<strong>Could not connect:</strong> ${info.message}`;
+        $("gdriveBrowserAuthBtn").disabled = false;
+        $("gdriveAuthCancelBtn").classList.add("hidden");
+        clearInterval(state.gdrivePollTimer);
+      } else if (info.status === "running") {
+        box.style.background = "var(--accent-soft)";
+        box.style.borderColor = "#bfdbfe";
+        box.style.color = "#1e3a8a";
+        box.innerHTML = `<div style="display:flex;align-items:center;gap:8px;"><span class="spinner"></span><span>${info.message}</span></div>${linkHtml}`;
+        $("gdriveBrowserAuthBtn").disabled = true;
+        $("gdriveAuthCancelBtn").classList.remove("hidden");
+      } else {
+        box.innerHTML = info.message || "Ready.";
+        $("gdriveBrowserAuthBtn").disabled = false;
+        $("gdriveAuthCancelBtn").classList.add("hidden");
+      }
     }
 
     function openModalDialog() {
@@ -1479,6 +1706,105 @@
           renderModalSetupStatus({ status: "error", message: err.message });
         }
       });
+      // Google Drive link intake
+      async function importGdriveLink() {
+        const inp = $("gdriveUrlInput");
+        const url = inp.value.trim();
+        if (!url) return;
+        const btn = $("addGdriveBtn");
+        const notice = $("uploadNotice");
+        btn.disabled = true;
+        btn.textContent = "Checking...";
+        notice.classList.remove("hidden");
+        notice.style.color = "var(--text-muted)";
+        notice.textContent = "Resolving Google Drive video link (streaming metadata)...";
+        try {
+          const res = await fetch("/api/import-gdrive", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Could not load Google Drive link");
+          inp.value = "";
+          notice.classList.add("hidden");
+          addVideos([data.video]);
+        } catch (err) {
+          notice.style.color = "var(--red)";
+          notice.textContent = err.message;
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Add Link";
+        }
+      }
+      $("addGdriveBtn").addEventListener("click", importGdriveLink);
+      $("gdriveUrlInput").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); importGdriveLink(); }
+      });
+
+      // Output destination chips (Beside Original / Google Drive / Custom Folder)
+      $("outDefaultChip").addEventListener("click", () => {
+        state.outputMode = "default";
+        syncOutputUI();
+      });
+      $("outGdriveChip").addEventListener("click", () => {
+        const st = state.status || {};
+        if (st.gdrive_desktop_dir) {
+          state.outputMode = "gdrive_desktop";
+          syncOutputUI();
+        } else if (st.rclone_remote) {
+          state.outputMode = "gdrive_rclone";
+          syncOutputUI();
+        } else {
+          openGdriveDialog();
+        }
+      });
+      $("outCustomChip").addEventListener("click", async () => {
+        if (state.status && state.status.is_macos) {
+          const res = await fetch("/api/pick-output-folder", { method: "POST" });
+          const data = await res.json();
+          if (data.folder) {
+            state.customOutputDir = data.folder;
+            state.outputMode = "custom";
+            syncOutputUI();
+          }
+        } else {
+          const typed = window.prompt("Enter folder path to save rendered MP4s:", state.customOutputDir || "");
+          if (typed && typed.trim()) {
+            state.customOutputDir = typed.trim();
+            state.outputMode = "custom";
+            syncOutputUI();
+          }
+        }
+      });
+
+      // Google Drive upload setup dialog
+      $("closeGdriveDialogBtn").addEventListener("click", closeGdriveDialog);
+      $("gdriveCloseFooterBtn").addEventListener("click", closeGdriveDialog);
+      $("gdriveDialogBackdrop").addEventListener("click", (e) => {
+        if (e.target === $("gdriveDialogBackdrop")) closeGdriveDialog();
+      });
+      $("gdriveBrowserAuthBtn").addEventListener("click", async () => {
+        try {
+          const res = await fetch("/api/gdrive/connect", { method: "POST" });
+          const info = await res.json();
+          if (!res.ok) throw new Error(info.error || "Failed to connect Google Drive");
+          renderGdriveSetupStatus(info);
+          clearInterval(state.gdrivePollTimer);
+          state.gdrivePollTimer = setInterval(async () => {
+            const r = await fetch("/api/gdrive/setup");
+            renderGdriveSetupStatus(await r.json());
+          }, 1000);
+        } catch (err) {
+          renderGdriveSetupStatus({ status: "error", message: err.message });
+        }
+      });
+      $("gdriveAuthCancelBtn").addEventListener("click", async () => {
+        clearInterval(state.gdrivePollTimer);
+        const res = await fetch("/api/gdrive/cancel", { method: "POST" });
+        renderGdriveSetupStatus(await res.json());
+      });
+
       // Native macOS Finder pickers (zero-copy instant selection even for multi-GB 4K videos!)
       $("pickFinderBtn").addEventListener("click", async () => {
         const res = await fetch("/api/pick-videos", { method: "POST" });
