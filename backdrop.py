@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -222,6 +223,112 @@ def _is_gdrive(val: str) -> bool:
     )
 
 
+def prepare_chunks(
+    video: str,
+    volume: modal.Volume,
+    max_workers: int = 4,
+    allow_chunking: bool = True,
+    gdrive_source: Optional[str] = None,
+) -> dict[str, Any]:
+    """Pull Drive input (if any) and losslessly keyframe-split long videos for parallel GPUs."""
+    from studio_backdrop.ffmpeg_utils import find_ffmpeg, probe_video
+
+    volume.reload()
+    if gdrive_source:
+        from studio_backdrop.gdrive import download_gdrive_file
+
+        print("[modal] Pulling video directly from Google Drive inside cloud...", flush=True)
+        dest = Path("/job/input.mp4")
+        local_in, drive_info = download_gdrive_file(gdrive_source, dest)
+        print(
+            f"[modal] Pulled {drive_info.filename} ({local_in.stat().st_size / 1e6:.1f} MB) from Google Drive.",
+            flush=True,
+        )
+        video = str(local_in)
+        volume.commit()
+
+    info = probe_video(video)
+    result: dict[str, Any] = {
+        "source_video": video,
+        "duration": round(info.duration, 2),
+        "fps_str": info.fps_str,
+        "width": info.width,
+        "height": info.height,
+        "chunks": [],
+    }
+
+    if allow_chunking and max_workers > 1 and info.duration >= 120.0:
+        n_chunks = min(max_workers, max(2, int(round(info.duration / 150.0))))
+        seg_time = max(45, int(info.duration / n_chunks) + 1)
+        chunks_dir = Path("/job/chunks")
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+        ffmpeg_bin = find_ffmpeg()
+        seg_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-v", "error",
+            "-i", video,
+            "-map", "0:v:0",
+            "-c:v", "copy",
+            "-an",
+            "-f", "segment",
+            "-segment_time", str(seg_time),
+            "-reset_timestamps", "1",
+            str(chunks_dir / "seg_%03d.mp4"),
+        ]
+        res = subprocess.run(seg_cmd, capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            segs = sorted(p for p in chunks_dir.glob("seg_*.mp4") if p.stat().st_size > 1024)
+            if len(segs) > 1:
+                volume.commit()
+                result["chunks"] = [str(p) for p in segs]
+                print(
+                    f"[modal] Split {info.duration:.0f}s video losslessly into {len(segs)} "
+                    f"keyframe-aligned chunks for parallel GPU rendering!",
+                    flush=True,
+                )
+    return result
+
+
+def stitch_chunks(
+    source_video: str,
+    rendered_chunks: list[str],
+    volume: modal.Volume,
+) -> None:
+    """Losslessly concatenate GPU-rendered video chunks and mux untouched original audio."""
+    from studio_backdrop.ffmpeg_utils import choose_audio_args, find_ffmpeg, probe_video
+
+    volume.reload()
+    ffmpeg_bin = find_ffmpeg()
+    info = probe_video(source_video)
+    audio_args, audio_mode = choose_audio_args(info)
+
+    concat_list = Path("/job/chunks/concat.txt")
+    lines = [f"file '{Path(p).resolve()}'" for p in rendered_chunks]
+    concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-v", "error",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", str(concat_list),
+        "-i", source_video,
+        "-map", "0:v:0",
+        *audio_args,
+        "-c:v", "copy",
+        "-movflags", "+faststart",
+        "/job/output.mp4",
+    ]
+    print(
+        f"[modal] Stitching {len(rendered_chunks)} chunks losslessly (audio={audio_mode})...",
+        flush=True,
+    )
+    subprocess.run(cmd, check=True)
+    volume.commit()
+
+
 def render(
     video: str,
     background: str,
@@ -234,8 +341,12 @@ def render(
     matte_max_side: int = 1920,
     crf: int = 19,
     gdrive_source: Optional[str] = None,
+    output_in_job: str = "/job/output.mp4",
+    force_fps: Optional[str] = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
+    volume.reload()
+
     gpu_name = "GPU"
     try:
         q = subprocess.run(
@@ -254,24 +365,34 @@ def render(
     if gdrive_source:
         from studio_backdrop.gdrive import download_gdrive_file
 
-        print("[modal] Pulling video directly from Google Drive inside L4 container...", flush=True)
+        print("[modal] Pulling video directly from Google Drive inside GPU container...", flush=True)
         local_in, drive_info = download_gdrive_file(gdrive_source, Path("/tmp/gdrive_input.mp4"))
         print(
             f"[modal] Pulled {drive_info.filename} ({local_in.stat().st_size / 1e6:.1f} MB) from Google Drive.",
             flush=True,
         )
-        video = str(local_in)
+        local_video = local_in
+    else:
+        # Stage input onto fast local NVMe SSD preserving basename (e.g. seg_000.mp4)
+        # so NVDEC decode never stalls on Volume FUSE I/O and per-chunk progress stays distinct.
+        src_p = Path(video)
+        local_video = Path("/tmp") / src_p.name
+        shutil.copy2(src_p, local_video)
+
+    local_out = Path("/tmp/render_out.mp4")
+    if local_out.exists():
+        local_out.unlink()
 
     cmd = [
         sys.executable,
         "-m",
         "studio_backdrop.cli",
         "render",
-        video,
+        str(local_video),
         "--bg",
         background,
         "--output",
-        "/job/output.mp4",
+        str(local_out),
         "--speed",
         speed,
         "--matte-max-side",
@@ -282,6 +403,8 @@ def render(
         str(crf),
         "--overwrite",
     ]
+    if force_fps:
+        cmd += ["--force-fps", str(force_fps)]
     if bg_blur is not None:
         cmd += ["--bg-blur", str(bg_blur)]
     if bg_brightness is not None:
@@ -289,8 +412,16 @@ def render(
     if bg_zoom is not None:
         cmd += ["--bg-zoom", str(bg_zoom)]
     subprocess.run(cmd, check=True)
+
+    dst_out = Path(output_in_job)
+    dst_out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(local_out, dst_out)
     volume.commit()
-    return {"gpu_seconds": round(time.monotonic() - t0, 2), "gpu_name": gpu_name}
+    return {
+        "gpu_seconds": round(time.monotonic() - t0, 2),
+        "gpu_name": gpu_name,
+        "output": output_in_job,
+    }
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -379,6 +510,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="store_true",
         help="Overwrite output file if it already exists.",
     )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=4,
+        help="Max parallel GPUs for long videos >= 2 min (default: 4; pass 1 to disable chunking).",
+    )
     args = parser.parse_args(argv)
 
     gdrive_url: Optional[str] = None
@@ -458,19 +595,46 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Match the container Python minor version to the local caller so Modal's
     # `serialized=True` function registration never hits a Python 3.11 vs 3.12 mismatch.
     container_python = f"{sys.version_info.major}.{sys.version_info.minor}"
+
+    # Prebuilt NVENC/NVDEC-enabled FFmpeg 7.1 static binary (falls back cleanly to apt ffmpeg)
+    install_nvenc_ffmpeg_cmd = (
+        "bash -c '"
+        "set -o pipefail; "
+        "URL=\"https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl-7.1.tar.xz\"; "
+        "if curl -fsSL --retry 2 --connect-timeout 15 \"$URL\" -o /tmp/ffmpeg.tar.xz; then "
+        "  mkdir -p /tmp/ffmpeg_extract && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg_extract --strip-components=1; "
+        "  cp /tmp/ffmpeg_extract/bin/ffmpeg /usr/local/bin/ffmpeg; "
+        "  cp /tmp/ffmpeg_extract/bin/ffprobe /usr/local/bin/ffprobe; "
+        "  chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe; "
+        "  rm -rf /tmp/ffmpeg.tar.xz /tmp/ffmpeg_extract; "
+        "  echo \"Installed NVENC-enabled FFmpeg 7.1 at /usr/local/bin/ffmpeg\"; "
+        "else "
+        "  echo \"Using system apt ffmpeg fallback\"; "
+        "fi'"
+    )
+
     image = (
         modal.Image.from_registry(
             "nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04", add_python=container_python
         )
-        .apt_install("ffmpeg")
+        .apt_install("ffmpeg", "curl", "xz-utils", "ca-certificates")
+        .run_commands(install_nvenc_ffmpeg_cmd)
         .pip_install(
             "onnxruntime-gpu==1.20.2",
             "numpy==1.26.4",
             "pillow==11.3.0",
             "imageio-ffmpeg==0.6.0",
         )
+        # PyTorch CUDA 12.4 powers zero-copy ONNX IO-Binding + 4K GPU compositing (~1.5ms/frame)
+        # ONLY inside Modal's Linux cloud container (local Intel Mac stays 100% PyTorch-free!).
+        .pip_install(
+            "torch==2.5.1+cu124",
+            extra_index_url="https://download.pytorch.org/whl/cu124",
+        )
         .env(
             {
+                # `video` capability mounts libnvidia-encode.so & libnvcuvid.so for NVENC/NVDEC!
+                "NVIDIA_DRIVER_CAPABILITIES": "all",
                 "PYTHONPATH": "/opt/plugin/engine",
                 "STUDIO_BACKDROP_CUDA": "1",
                 "STUDIO_BACKDROP_CACHE_DIR": "/opt/rvm-models",
@@ -486,8 +650,38 @@ def main(argv: Optional[list[str]] = None) -> int:
         .add_local_dir(assets, "/opt/plugin/assets/backgrounds", copy=True)
     )
 
+    # Tiny ~1s cold-start CPU image for lossless keyframe splitting & stitching on long videos
+    cpu_helper_image = (
+        modal.Image.debian_slim(python_version=container_python)
+        .apt_install("ffmpeg")
+        .pip_install("numpy==1.26.4", "pillow==11.3.0")
+        .env({"PYTHONPATH": "/opt/plugin/engine"})
+        .add_local_dir(
+            plugin / "engine/studio_backdrop",
+            "/opt/plugin/engine/studio_backdrop",
+            copy=True,
+            ignore=["**/__pycache__/**", "*.pyc"],
+        )
+    )
+
+    is_video_bg = custom is not None and custom.suffix.lower() in VIDEO_EXTS
+    local_duration = 0.0
+    if video_path is not None:
+        try:
+            from studio_backdrop.ffmpeg_utils import probe_video
+
+            local_duration = probe_video(video_path).duration
+        except Exception:
+            local_duration = 0.0
+
+    use_coordinator = (
+        max(1, int(args.max_workers)) > 1
+        and not is_video_bg
+        and (gdrive_url is not None or local_duration >= 120.0)
+    )
+
     app = modal.App("studio-backdrop")
-    with modal.enable_output(), modal.Volume.ephemeral() as volume:
+    with modal.enable_output(), modal.Volume.ephemeral(version=2) as volume:
         worker = app.function(
             image=image,
             # Automatic GPU fallback: try L4 first, immediately fall back to T4 (cheaper & abundant)
@@ -499,6 +693,24 @@ def main(argv: Optional[list[str]] = None) -> int:
             volumes={"/job": volume},
             serialized=True,
         )(render)
+
+        splitter = app.function(
+            image=cpu_helper_image,
+            cpu=2,
+            memory=2048,
+            timeout=1800,
+            volumes={"/job": volume},
+            serialized=True,
+        )(prepare_chunks)
+
+        stitcher = app.function(
+            image=cpu_helper_image,
+            cpu=2,
+            memory=2048,
+            timeout=1800,
+            volumes={"/job": volume},
+            serialized=True,
+        )(stitch_chunks)
 
         source_in_vol = ""
         if video_path is not None:
@@ -517,39 +729,114 @@ def main(argv: Optional[list[str]] = None) -> int:
                 batch.put_file(custom, "/" + Path(background).name)
 
         print(
-            f"[modal] Rendering on Modal GPU (L4 -> T4 -> A10 auto-fallback, preset={label}, speed={args.speed})...",
+            f"[modal] Rendering on Modal GPU (CUDA compositing + NVENC, L4 -> T4 -> A10 auto-fallback, "
+            f"preset={label}, speed={args.speed})...",
             flush=True,
         )
         t_remote = time.monotonic()
+        worker_stats_list: list[dict[str, Any]] = []
         with app.run():
-            remote_stats = worker.remote(
-                "/job" + source_in_vol if source_in_vol else "",
-                background,
-                volume,
-                speed=args.speed,
-                bg_blur=args.bg_blur,
-                bg_brightness=args.bg_brightness,
-                bg_zoom=args.bg_zoom,
-                edge_tightness=args.edge_tightness,
-                matte_max_side=args.matte_max_side,
-                crf=args.crf,
-                gdrive_source=gdrive_url,
-            )
-        gpu_secs = (
-            float(remote_stats.get("gpu_seconds"))
-            if isinstance(remote_stats, dict) and remote_stats.get("gpu_seconds") is not None
-            else (time.monotonic() - t_remote)
-        )
-        allocated_gpu = (
-            str(remote_stats.get("gpu_name"))
-            if isinstance(remote_stats, dict) and remote_stats.get("gpu_name")
-            else "L4"
-        )
-        cost_info = estimate_modal_cost(gpu_secs, allocated_gpu)
+            if use_coordinator:
+                plan = splitter.remote(
+                    "/job" + source_in_vol if source_in_vol else "",
+                    volume,
+                    max_workers=max(1, int(args.max_workers)),
+                    allow_chunking=not is_video_bg,
+                    gdrive_source=gdrive_url,
+                )
+                chunks = plan.get("chunks") or []
+                if len(chunks) > 1:
+                    print(f"[modal] PARALLEL_CHUNKS {len(chunks)}", flush=True)
+                    fps_lock = plan.get("fps_str")
+                    chunk_calls = [
+                        (
+                            seg_path,
+                            background,
+                            volume,
+                            args.speed,
+                            args.bg_blur,
+                            args.bg_brightness,
+                            args.bg_zoom,
+                            args.edge_tightness,
+                            args.matte_max_side,
+                            args.crf,
+                            None,
+                            f"/job/chunks/out_{i:03d}.mp4",
+                            fps_lock,
+                        )
+                        for i, seg_path in enumerate(chunks)
+                    ]
+                    worker_stats_list = list(worker.starmap(chunk_calls))
+                    out_chunks = [f"/job/chunks/out_{i:03d}.mp4" for i in range(len(chunks))]
+                    stitcher.remote(plan["source_video"], out_chunks, volume)
+                else:
+                    worker_stats_list = [
+                        worker.remote(
+                            plan["source_video"],
+                            background,
+                            volume,
+                            speed=args.speed,
+                            bg_blur=args.bg_blur,
+                            bg_brightness=args.bg_brightness,
+                            bg_zoom=args.bg_zoom,
+                            edge_tightness=args.edge_tightness,
+                            matte_max_side=args.matte_max_side,
+                            crf=args.crf,
+                            gdrive_source=None,
+                        )
+                    ]
+            else:
+                worker_stats_list = [
+                    worker.remote(
+                        "/job" + source_in_vol if source_in_vol else "",
+                        background,
+                        volume,
+                        speed=args.speed,
+                        bg_blur=args.bg_blur,
+                        bg_brightness=args.bg_brightness,
+                        bg_zoom=args.bg_zoom,
+                        edge_tightness=args.edge_tightness,
+                        matte_max_side=args.matte_max_side,
+                        crf=args.crf,
+                        gdrive_source=gdrive_url,
+                    )
+                ]
+
+        total_gpu_secs = 0.0
+        total_est_usd = 0.0
+        gpu_names_seen: list[str] = []
+        for st in worker_stats_list:
+            if not isinstance(st, dict):
+                continue
+            g_sec = float(st.get("gpu_seconds") or 0.0)
+            g_name = str(st.get("gpu_name") or "L4")
+            c = estimate_modal_cost(g_sec, g_name)
+            total_gpu_secs += c["gpu_seconds"]
+            total_est_usd += c["estimated_usd"]
+            if c["gpu"] not in gpu_names_seen:
+                gpu_names_seen.append(c["gpu"])
+
+        if total_gpu_secs <= 0.0:
+            fallback_c = estimate_modal_cost(time.monotonic() - t_remote, "L4")
+            total_gpu_secs = fallback_c["gpu_seconds"]
+            total_est_usd = fallback_c["estimated_usd"]
+            gpu_names_seen = [fallback_c["gpu"]]
+
+        gpu_summary_label = "/".join(gpu_names_seen) if gpu_names_seen else "GPU"
+        if len(worker_stats_list) > 1:
+            gpu_summary_label = f"{len(worker_stats_list)}x {gpu_summary_label}"
+        cost_info = {
+            "gpu": gpu_summary_label,
+            "workers": len(worker_stats_list),
+            "gpu_seconds": round(total_gpu_secs, 2),
+            "wall_seconds": round(time.monotonic() - t_remote, 2),
+            "rate_per_sec": round(total_est_usd / max(total_gpu_secs, 1e-6), 8),
+            "estimated_usd": round(total_est_usd, 5),
+        }
         print(f"[modal] COST_JSON {json.dumps(cost_info)}", flush=True)
         print(
-            f"[modal] {cost_info['gpu']} GPU compute: {cost_info['gpu_seconds']:.1f}s "
-            f"(~${cost_info['estimated_usd']:.4f} at ${cost_info['rate_per_sec'] * 60:.3f}/min)",
+            f"[modal] {cost_info['gpu']} compute: {cost_info['gpu_seconds']:.1f}s GPU-sec "
+            f"in {cost_info['wall_seconds']:.1f}s wall (~${cost_info['estimated_usd']:.4f})",
             flush=True,
         )
 

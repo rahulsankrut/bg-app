@@ -95,8 +95,9 @@ class ActiveJobConflictError(RuntimeError):
         self.active_job_id = active_job_id
 
 PROGRESS_RE = re.compile(
-    r":\s*(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\s+frames,\s*(\d+(?:\.\d+)?)\s*fps(?:,\s*ETA\s*(\d+)s)?\)"
+    r"(?:\[studio-backdrop\]\s+([^:\s]+))?:\s*(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\s+frames,\s*(\d+(?:\.\d+)?)\s*fps(?:,\s*ETA\s*(\d+)s)?\)"
 )
+PARALLEL_CHUNKS_RE = re.compile(r"\[modal\]\s+PARALLEL_CHUNKS\s+(\d+)")
 GDRIVE_DL_RE = re.compile(r"\[gdrive\]\s+Downloading\s+.*?:\s*(\d+)%")
 MODAL_COST_JSON_RE = re.compile(r"\[modal\]\s+COST_JSON\s+(\{.*\})")
 MODAL_URL_RE = re.compile(r"https://(?:www\.)?modal\.com/\S+")
@@ -1454,6 +1455,10 @@ class AppState:
                     job._proc = proc
 
                 assert proc.stdout is not None
+                chunk_count = 1
+                chunk_pcts: dict[str, float] = {}
+                chunk_fps: dict[str, float] = {}
+                chunk_etas: dict[str, int] = {}
                 try:
                     for raw_line in proc.stdout:
                         line = raw_line.strip()
@@ -1478,27 +1483,64 @@ class AppState:
                                 pass
                             continue
 
+                        pm = PARALLEL_CHUNKS_RE.search(line)
+                        if pm:
+                            chunk_count = max(1, int(pm.group(1)))
+                            with job._lock:
+                                item.percent = max(item.percent, 15.0)
+                                item.phase = f"Spinning up {chunk_count} parallel Modal GPUs..."
+                                job.phase = f"[{idx + 1}/{total}] {item.input_name}: {item.phase}"
+                            continue
+
                         m = PROGRESS_RE.search(line)
                         with job._lock:
                             if m:
-                                pct = float(m.group(1))
-                                fps_val = float(m.group(4))
-                                eta_val = int(m.group(5)) if m.group(5) else None
-                                item.percent = pct
-                                item.render_fps = fps_val
-                                item.eta_sec = eta_val
-                                eta_txt = f" • ETA {eta_val}s" if eta_val is not None else ""
-                                item.phase = f"Rendering {pct:.1f}% ({fps_val:.1f} fps{eta_txt})"
+                                seg_key = m.group(1) or "main"
+                                pct = float(m.group(2))
+                                fps_val = float(m.group(5))
+                                eta_val = int(m.group(6)) if m.group(6) else None
+                                if chunk_count > 1:
+                                    chunk_pcts[seg_key] = pct
+                                    chunk_fps[seg_key] = fps_val
+                                    if eta_val is not None:
+                                        chunk_etas[seg_key] = eta_val
+                                    agg_pct = min(92.0, sum(chunk_pcts.values()) / max(chunk_count, len(chunk_pcts)))
+                                    agg_fps = sum(chunk_fps.values())
+                                    agg_eta = max(chunk_etas.values()) if chunk_etas else None
+                                    item.percent = max(item.percent, agg_pct)
+                                    item.render_fps = round(agg_fps, 1)
+                                    item.eta_sec = agg_eta
+                                    eta_txt = f" • ETA {agg_eta}s" if agg_eta is not None else ""
+                                    item.phase = (
+                                        f"Rendering {agg_pct:.1f}% ({agg_fps:.1f} fps across "
+                                        f"{len(chunk_pcts)}/{chunk_count} GPUs{eta_txt})"
+                                    )
+                                else:
+                                    item.percent = pct
+                                    item.render_fps = fps_val
+                                    item.eta_sec = eta_val
+                                    eta_txt = f" • ETA {eta_val}s" if eta_val is not None else ""
+                                    item.phase = f"Rendering {pct:.1f}% ({fps_val:.1f} fps{eta_txt})"
+                            elif "[modal] Stitching" in line:
+                                item.percent = max(item.percent, 92.0)
+                                item.phase = "Stitching parallel GPU chunks + copying original audio..."
+                            elif "[modal] Split " in line:
+                                item.percent = max(item.percent, 12.0)
+                                item.phase = "Splitting video for parallel GPUs..."
                             elif "[modal] Allocated GPU worker:" in line:
                                 allocated = line.split(":", 1)[1].strip()
                                 item.gpu_name = allocated
                                 item.percent = max(item.percent, 15.0)
-                                item.phase = f"Running on {allocated}..."
+                                item.phase = (
+                                    f"Running on {chunk_count} parallel GPUs ({allocated})..."
+                                    if chunk_count > 1
+                                    else f"Running on {allocated}..."
+                                )
                             elif "waiting to be scheduled" in line.lower():
                                 item.phase = "Waiting for Modal GPU capacity (trying fallback GPUs)..."
                             elif "[modal] Pulling video directly from Google Drive" in line:
                                 item.percent = max(item.percent, 8.0)
-                                item.phase = "Modal GPU pulling video from Google Drive..."
+                                item.phase = "Modal cloud pulling video from Google Drive..."
                             elif GDRIVE_DL_RE.search(line):
                                 gm = GDRIVE_DL_RE.search(line)
                                 if gm:
@@ -1514,7 +1556,7 @@ class AppState:
                                 item.percent = max(item.percent, 94.0)
                                 item.phase = "Downloading finished MP4..."
                             elif "Building image" in line or "Creating image" in line:
-                                item.phase = "Building cloud GPU image (first run only)..."
+                                item.phase = "Building turbo CUDA + NVENC GPU image (first run only)..."
                             job.phase = f"[{idx + 1}/{total}] {item.input_name}: {item.phase}"
                             job.overall_percent = (
                                 sum(it.percent for it in job.items) / max(total, 1)

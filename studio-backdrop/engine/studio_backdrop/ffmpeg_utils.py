@@ -305,6 +305,28 @@ def _probe_with_ffmpeg(
     )
 
 
+def can_use_cuda_decode(ffmpeg_bin: str, input_path: Path) -> bool:
+    """Quick 1-frame probe to verify NVIDIA NVDEC hardware decoding works for `input_path`."""
+    if os.environ.get("STUDIO_BACKDROP_CUDA") != "1":
+        return False
+    probe = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-v", "error",
+            "-hwaccel", "cuda",
+            "-i", str(input_path),
+            "-map", "0:v:0",
+            "-frames:v", "1",
+            "-f", "null",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    return probe.returncode == 0
+
+
 def choose_video_encoder(ffmpeg_bin: str, prefer_hw: bool = True, crf: int = 19) -> list[str]:
     """Choose best H.264 encoder (VideoToolbox on macOS, NVENC on CUDA Linux, else fast libx264)."""
     if prefer_hw and os.uname().sysname == "Darwin":
@@ -334,26 +356,37 @@ def choose_video_encoder(ffmpeg_bin: str, prefer_hw: bool = True, crf: int = 19)
             ]
 
     if prefer_hw and os.environ.get("STUDIO_BACKDROP_CUDA") == "1":
-        nvenc_probe = subprocess.run(
+        # Try fast high-quality NVENC VBR/CQ encoding first; fall back to simpler flags if older FFmpeg
+        for nvenc_args in (
             [
-                ffmpeg_bin, "-v", "error",
-                "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.05",
-                "-frames:v", "1",
-                "-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(crf),
-                "-pix_fmt", "yuv420p", "-f", "null", "-",
-            ],
-            capture_output=True,
-            check=False,
-        )
-        if nvenc_probe.returncode == 0:
-            return [
                 "-c:v", "h264_nvenc",
                 "-preset", "p4",
                 "-rc", "vbr",
                 "-cq", str(crf),
                 "-b:v", "0",
                 "-pix_fmt", "yuv420p",
-            ]
+            ],
+            [
+                "-c:v", "h264_nvenc",
+                "-preset", "fast",
+                "-cq", str(crf),
+                "-pix_fmt", "yuv420p",
+            ],
+        ):
+            nvenc_probe = subprocess.run(
+                [
+                    ffmpeg_bin, "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.05",
+                    "-frames:v", "1",
+                    *nvenc_args,
+                    "-f", "null", "-",
+                ],
+                capture_output=True,
+                check=False,
+                timeout=15,
+            )
+            if nvenc_probe.returncode == 0:
+                return nvenc_args
 
     # Software libx264 (`-preset fast` cuts CPU overhead ~2x vs `medium` at identical CRF quality)
     x264_probe = subprocess.run(

@@ -160,6 +160,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         threads=args.threads,
         skip_existing=not args.overwrite,
         suffix=args.suffix,
+        force_fps=args.force_fps,
         quiet=args.quiet,
     )
     summary = render_batch(
@@ -323,7 +324,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument(
         "--no-hw-encode",
         action="store_true",
-        help="Force software libx264 instead of macOS VideoToolbox hardware encoding.",
+        help="Force software libx264 instead of hardware encoding.",
+    )
+    p_ren.add_argument(
+        "--force-fps",
+        default=None,
+        help="Lock output framerate string (used internally for parallel segment stitching).",
     )
     add_style_flags(p_ren)
     p_ren.set_defaults(func=_cmd_render)

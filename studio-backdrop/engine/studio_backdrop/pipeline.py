@@ -18,12 +18,14 @@ from PIL import Image, ImageDraw
 
 from .ffmpeg_utils import (
     VIDEO_EXTENSIONS,
+    can_use_cuda_decode,
     choose_audio_args,
     choose_video_encoder,
     extract_sample_frames,
     find_ffmpeg,
     probe_video,
 )
+from .gpu_pipeline import CudaRVMCompositor, is_gpu_compositor_available
 from .matte import MatteConfig, RVMMattingEngine, composite_frame
 from .presets import (
     BackgroundProvider,
@@ -54,6 +56,7 @@ class RenderOptions:
     threads: Optional[int] = None
     skip_existing: bool = True
     suffix: Optional[str] = None
+    force_fps: Optional[str] = None
     quiet: bool = False
 
 
@@ -161,11 +164,14 @@ def render_single_video(
 
     ffmpeg_bin = ffmpeg_bin or find_ffmpeg()
     info = probe_video(input_path)
+    fps_str = options.force_fps or info.fps_str
     enc_args = video_enc_args or choose_video_encoder(
         ffmpeg_bin, prefer_hw=options.prefer_hw_encode, crf=options.crf
     )
     enc_name = enc_args[1] if len(enc_args) >= 2 else "unknown"
     audio_args, audio_mode = choose_audio_args(info)
+    use_cuda_dec = can_use_cuda_decode(ffmpeg_bin, input_path)
+    use_gpu_comp = is_gpu_compositor_available()
 
     matte_w, matte_h = engine.config.matte_dimensions_for(info.width, info.height)
     downsample_ratio = engine.config.downsample_ratio_for(matte_w, matte_h)
@@ -175,15 +181,17 @@ def render_single_video(
     if tmp_output.exists():
         tmp_output.unlink(missing_ok=True)
 
-    # Decode stream: FFmpeg auto-rotates, normalizes even dimensions, and outputs CFR
-    # matching the probed nominal FPS so audio stays locked in sync even for VFR clips.
-    decode_cmd = [
-        ffmpeg_bin,
-        "-v", "error",
-        "-i", str(input_path),
-        "-map", "0:v:0",
-        "-vf", f"scale={info.width}:{info.height}:flags=lanczos",
-        "-r", info.fps_str,
+    # Decode stream: use NVIDIA NVDEC when available, skip no-op Lanczos scale when dimensions match,
+    # and output CFR matching the nominal FPS so audio stays locked in sync even for VFR clips.
+    decode_cmd = [ffmpeg_bin, "-v", "error"]
+    if use_cuda_dec:
+        decode_cmd += ["-hwaccel", "cuda"]
+    decode_cmd += ["-i", str(input_path), "-map", "0:v:0"]
+    needs_scale = (info.raw_width != info.width) or (info.raw_height != info.height) or (info.rotation != 0)
+    if needs_scale:
+        decode_cmd += ["-vf", f"scale={info.width}:{info.height}:flags=lanczos"]
+    decode_cmd += [
+        "-r", fps_str,
         "-f", "rawvideo",
         "-pix_fmt", "rgb24",
         "pipe:1",
@@ -198,15 +206,26 @@ def render_single_video(
         "-f", "rawvideo",
         "-pix_fmt", "rgb24",
         "-s", f"{info.width}x{info.height}",
-        "-r", info.fps_str,
+        "-r", fps_str,
         "-i", "pipe:0",
         "-i", str(input_path),
         "-map", "0:v:0",
         *audio_args,
         *enc_args,
+        "-video_track_timescale", "90000",
         "-movflags", "+faststart",
         str(tmp_output),
     ]
+
+    if not options.quiet:
+        comp_mode = "cuda-torch-iobinding" if use_gpu_comp else "cpu-pillow"
+        dec_mode = "cuda-nvdec" if use_cuda_dec else "cpu"
+        print(
+            f"[studio-backdrop] Pipeline: {info.width}x{info.height} -> matte {matte_w}x{matte_h} "
+            f"| compositor={comp_mode} | decode={dec_mode} | encode={enc_name} | audio={audio_mode}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     frame_bytes = info.width * info.height * 3
     engine.reset()
@@ -240,8 +259,9 @@ def render_single_video(
         },
     )
 
-    read_q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=2)
-    write_q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=2)
+    q_depth = 4 if use_gpu_comp else 2
+    read_q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=q_depth)
+    write_q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=q_depth)
     stop_event = threading.Event()
     worker_errors: list[Exception] = []
 
@@ -271,15 +291,31 @@ def render_single_video(
             brightness=options.bg_brightness,
             zoom=options.bg_zoom,
         ) as bg_provider:
+            gpu_comp: Optional[CudaRVMCompositor] = None
+            if use_gpu_comp:
+                gpu_comp = CudaRVMCompositor(
+                    engine=engine,
+                    full_w=info.width,
+                    full_h=info.height,
+                    matte_w=matte_w,
+                    matte_h=matte_h,
+                    downsample_ratio=downsample_ratio,
+                    white_despill=options.white_despill,
+                    edge_tightness=options.edge_tightness,
+                    static_bg_pil=bg_provider._static_frame,
+                )
+
             dec_proc = subprocess.Popen(
                 decode_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                bufsize=min(frame_bytes * 2, 64 * 1024 * 1024),
             )
             enc_proc = subprocess.Popen(
                 encode_cmd,
                 stdin=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                bufsize=min(frame_bytes * 2, 64 * 1024 * 1024),
             )
             assert dec_proc.stdout is not None
             assert enc_proc.stdin is not None
@@ -332,27 +368,33 @@ def render_single_video(
                 if raw is None or stop_event.is_set():
                     break
 
-                frame = np.frombuffer(raw, dtype=np.uint8).reshape(
-                    (info.height, info.width, 3)
-                )
-                matte_in = engine.prepare_matte_input(frame, matte_w, matte_h)
+                if gpu_comp is not None:
+                    dyn_bg = bg_provider.next_frame() if resolved_bg.is_video else None
+                    out_bytes = gpu_comp.process_frame_bytes(raw, dynamic_bg_pil=dyn_bg)
+                else:
+                    frame = np.frombuffer(raw, dtype=np.uint8).reshape(
+                        (info.height, info.width, 3)
+                    )
+                    matte_in = engine.prepare_matte_input(frame, matte_w, matte_h)
 
-                if frames_done == 0:
-                    engine.warmup_on_frame(matte_in, downsample_ratio)
+                    if frames_done == 0:
+                        engine.warmup_on_frame(matte_in, downsample_ratio)
 
-                fgr, pha = engine.step(matte_in, downsample_ratio)
-                bg_img = bg_provider.next_frame()
-                comp_pil = composite_frame(
-                    src_rgb_u8=frame,
-                    fgr_hw3=fgr,
-                    pha_hw1=pha,
-                    bg_source=bg_img,
-                    white_despill=options.white_despill,
-                    edge_tightness=options.edge_tightness,
-                    return_pil=True,
-                )
-                assert isinstance(comp_pil, Image.Image)
-                if not _put_with_stop(write_q, comp_pil.tobytes()):
+                    fgr, pha = engine.step(matte_in, downsample_ratio)
+                    bg_img = bg_provider.next_frame()
+                    comp_pil = composite_frame(
+                        src_rgb_u8=frame,
+                        fgr_hw3=fgr,
+                        pha_hw1=pha,
+                        bg_source=bg_img,
+                        white_despill=options.white_despill,
+                        edge_tightness=options.edge_tightness,
+                        return_pil=True,
+                    )
+                    assert isinstance(comp_pil, Image.Image)
+                    out_bytes = comp_pil.tobytes()
+
+                if not _put_with_stop(write_q, out_bytes):
                     break
                 frames_done += 1
 

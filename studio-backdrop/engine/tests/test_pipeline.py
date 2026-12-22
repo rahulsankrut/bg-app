@@ -366,20 +366,123 @@ class TestWebUIBackendAndEdgeCases(unittest.TestCase):
                     self.assertEqual(binfo["local_tracked_renders"], 2)
                     self.assertGreater(binfo["rate_per_min_usd"], 0.01)
 
-                    # Verify COST_JSON regex matches backdrop.py's output format
+                    # Verify COST_JSON & parallel chunk progress regexes
                     m = ui_mod.MODAL_COST_JSON_RE.search(
-                        '[modal] COST_JSON {"gpu_seconds": 42.3, "estimated_usd": 0.01168}'
+                        '[modal] COST_JSON {"gpu": "4x T4", "gpu_seconds": 120.4, "estimated_usd": 0.0265}'
                     )
                     self.assertIsNotNone(m)
                     assert m is not None
                     parsed = json.loads(m.group(1))
-                    self.assertAlmostEqual(parsed["gpu_seconds"], 42.3, places=2)
-                    self.assertAlmostEqual(parsed["estimated_usd"], 0.01168, places=5)
+                    self.assertEqual(parsed["gpu"], "4x T4")
+                    self.assertAlmostEqual(parsed["gpu_seconds"], 120.4, places=2)
+                    self.assertAlmostEqual(parsed["estimated_usd"], 0.0265, places=5)
+
+                    pm = ui_mod.PARALLEL_CHUNKS_RE.search("[modal] PARALLEL_CHUNKS 4")
+                    self.assertIsNotNone(pm)
+                    assert pm is not None
+                    self.assertEqual(int(pm.group(1)), 4)
+
+                    p_single = ui_mod.PROGRESS_RE.search(
+                        "[studio-backdrop] seg_002.mp4:  48.5% (2260/4666 frames, 52.3 fps, ETA 46s)"
+                    )
+                    self.assertIsNotNone(p_single)
+                    assert p_single is not None
+                    self.assertEqual(p_single.group(1), "seg_002.mp4")
+                    self.assertAlmostEqual(float(p_single.group(2)), 48.5, places=1)
+                    self.assertAlmostEqual(float(p_single.group(5)), 52.3, places=1)
+                    self.assertEqual(int(p_single.group(6)), 46)
                 finally:
                     ui_mod.BILLING_STATE_FILE = orig_billing_file
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_gpu_compositor_disabled_without_cuda_and_chunk_concat_audio_lossless(self) -> None:
+        from studio_backdrop.gpu_pipeline import is_gpu_compositor_available
+
+        # On macOS / CPU environments without STUDIO_BACKDROP_CUDA=1, must stay cleanly disabled
+        self.assertFalse(is_gpu_compositor_available())
+
+        # Verify keyframe segment split -> chunk render with force_fps -> lossless concat + audio copy
+        ffmpeg_bin = find_ffmpeg()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src = tmp_dir / "long_test.mp4"
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=white:s=320x180:r=24:d=2.0",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.0",
+                    "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-shortest",
+                    str(src),
+                ],
+                check=True,
+            )
+
+            chunks_dir = tmp_dir / "chunks"
+            chunks_dir.mkdir()
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-v", "error",
+                    "-i", str(src),
+                    "-map", "0:v:0", "-c:v", "copy", "-an",
+                    "-f", "segment", "-segment_time", "1", "-reset_timestamps", "1",
+                    str(chunks_dir / "seg_%03d.mp4"),
+                ],
+                check=True,
+            )
+            segs = sorted(chunks_dir.glob("seg_*.mp4"))
+            self.assertGreaterEqual(len(segs), 2)
+
+            src_info = probe_video(src)
+            out_segs = []
+            for idx, seg in enumerate(segs):
+                out_seg = chunks_dir / f"out_{idx:03d}.mp4"
+                opts = RenderOptions(
+                    background="executive-walnut-office",
+                    speed="fast",
+                    force_fps=src_info.fps_str,
+                    quiet=True,
+                    skip_existing=False,
+                )
+                summary = render_batch([seg], out_seg, opts)
+                self.assertEqual(summary["errors"], 0)
+                self.assertTrue(out_seg.is_file())
+                out_segs.append(out_seg)
+
+            concat_txt = chunks_dir / "concat.txt"
+            concat_txt.write_text(
+                "\n".join(f"file '{p.resolve()}'" for p in out_segs) + "\n",
+                encoding="utf-8",
+            )
+            stitched = tmp_dir / "stitched.mp4"
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-v", "error",
+                    "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+                    "-i", str(src),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "copy",
+                    "-movflags", "+faststart",
+                    str(stitched),
+                ],
+                check=True,
+            )
+            stitched_info = probe_video(stitched)
+            self.assertEqual((stitched_info.width, stitched_info.height), (320, 180))
+            self.assertTrue(stitched_info.has_audio)
+            self.assertGreater(stitched_info.duration, 1.8)
+
+            def audio_hash(p: Path) -> str:
+                return subprocess.run(
+                    [ffmpeg_bin, "-v", "error", "-i", str(p), "-map", "0:a:0", "-c:a", "copy", "-f", "streamhash", "-"],
+                    capture_output=True, text=True, check=True,
+                ).stdout.strip()
+
+            self.assertEqual(audio_hash(src), audio_hash(stitched))
 
 
 if __name__ == "__main__":
