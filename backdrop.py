@@ -596,21 +596,26 @@ def main(argv: Optional[list[str]] = None) -> int:
     # `serialized=True` function registration never hits a Python 3.11 vs 3.12 mismatch.
     container_python = f"{sys.version_info.major}.{sys.version_info.minor}"
 
-    # Prebuilt NVENC/NVDEC-enabled FFmpeg 7.1 static binary (falls back cleanly to apt ffmpeg)
+    # Prebuilt NVENC/NVDEC-enabled FFmpeg static binary (tries n7.1, then master, falls back to apt)
     install_nvenc_ffmpeg_cmd = (
         "bash -c '"
         "set -o pipefail; "
-        "URL=\"https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl-7.1.tar.xz\"; "
-        "if curl -fsSL --retry 2 --connect-timeout 15 \"$URL\" -o /tmp/ffmpeg.tar.xz; then "
-        "  mkdir -p /tmp/ffmpeg_extract && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg_extract --strip-components=1; "
-        "  cp /tmp/ffmpeg_extract/bin/ffmpeg /usr/local/bin/ffmpeg; "
-        "  cp /tmp/ffmpeg_extract/bin/ffprobe /usr/local/bin/ffprobe; "
-        "  chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe; "
-        "  rm -rf /tmp/ffmpeg.tar.xz /tmp/ffmpeg_extract; "
-        "  echo \"Installed NVENC-enabled FFmpeg 7.1 at /usr/local/bin/ffmpeg\"; "
-        "else "
-        "  echo \"Using system apt ffmpeg fallback\"; "
-        "fi'"
+        "INSTALLED=0; "
+        "for URL in "
+        "\"https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl.tar.xz\" "
+        "\"https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz\"; do "
+        "  if curl -fsSL --retry 2 --connect-timeout 15 \"$URL\" -o /tmp/ffmpeg.tar.xz; then "
+        "    rm -rf /tmp/ffmpeg_extract && mkdir -p /tmp/ffmpeg_extract; "
+        "    tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg_extract --strip-components=1; "
+        "    cp /tmp/ffmpeg_extract/bin/ffmpeg /usr/local/bin/ffmpeg; "
+        "    cp /tmp/ffmpeg_extract/bin/ffprobe /usr/local/bin/ffprobe; "
+        "    chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe; "
+        "    rm -rf /tmp/ffmpeg.tar.xz /tmp/ffmpeg_extract; "
+        "    echo \"Installed NVENC-enabled FFmpeg from $URL\"; "
+        "    INSTALLED=1; break; "
+        "  fi; "
+        "done; "
+        "if [ \"$INSTALLED\" -eq 0 ]; then echo \"Using system apt ffmpeg fallback\"; fi'"
     )
 
     image = (
@@ -665,19 +670,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
 
     is_video_bg = custom is not None and custom.suffix.lower() in VIDEO_EXTS
-    local_duration = 0.0
-    if video_path is not None:
-        try:
-            from studio_backdrop.ffmpeg_utils import probe_video
-
-            local_duration = probe_video(video_path).duration
-        except Exception:
-            local_duration = 0.0
-
+    # NOTE: Do NOT import numpy-dependent ffmpeg_utils locally (backdrop.py's PEP 723 venv stays minimal).
+    # Any local file >= 40 MB (or any Google Drive link) runs the 2s cloud splitter, which probes exact
+    # duration and fans out across up to 4 parallel GPUs whenever duration >= 120s.
+    local_size_bytes = video_path.stat().st_size if video_path is not None else 0
     use_coordinator = (
         max(1, int(args.max_workers)) > 1
         and not is_video_bg
-        and (gdrive_url is not None or local_duration >= 120.0)
+        and (gdrive_url is not None or local_size_bytes >= 40_000_000)
     )
 
     app = modal.App("studio-backdrop")

@@ -357,6 +357,7 @@ def choose_video_encoder(ffmpeg_bin: str, prefer_hw: bool = True, crf: int = 19)
 
     if prefer_hw and os.environ.get("STUDIO_BACKDROP_CUDA") == "1":
         # Try fast high-quality NVENC VBR/CQ encoding first; fall back to simpler flags if older FFmpeg
+        last_nvenc_err = ""
         for nvenc_args in (
             [
                 "-c:v", "h264_nvenc",
@@ -382,19 +383,31 @@ def choose_video_encoder(ffmpeg_bin: str, prefer_hw: bool = True, crf: int = 19)
                     "-f", "null", "-",
                 ],
                 capture_output=True,
+                text=True,
                 check=False,
                 timeout=15,
             )
             if nvenc_probe.returncode == 0:
                 return nvenc_args
+            last_nvenc_err = (nvenc_probe.stderr or "").strip()
+        if last_nvenc_err:
+            import sys
 
-    # Software libx264 (`-preset fast` cuts CPU overhead ~2x vs `medium` at identical CRF quality)
+            print(
+                f"[studio-backdrop] Note: h264_nvenc unavailable ({last_nvenc_err.splitlines()[-1]}), "
+                "using fast libx264",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    # Software libx264 (`veryfast` on CUDA cloud fallback cuts 4K CPU bottleneck ~2x at same CRF)
+    x264_preset = "veryfast" if os.environ.get("STUDIO_BACKDROP_CUDA") == "1" else "fast"
     x264_probe = subprocess.run(
         [
             ffmpeg_bin, "-v", "error",
             "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.05",
             "-frames:v", "1",
-            "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", x264_preset, "-pix_fmt", "yuv420p",
             "-f", "null", "-",
         ],
         capture_output=True,
@@ -403,7 +416,7 @@ def choose_video_encoder(ffmpeg_bin: str, prefer_hw: bool = True, crf: int = 19)
     if x264_probe.returncode == 0:
         return [
             "-c:v", "libx264",
-            "-preset", "fast",
+            "-preset", x264_preset,
             "-crf", str(crf),
             "-pix_fmt", "yuv420p",
         ]
