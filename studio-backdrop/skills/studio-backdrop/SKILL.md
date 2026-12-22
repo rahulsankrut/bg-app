@@ -29,25 +29,28 @@ Check environment readiness (platform, ONNX Runtime, FFmpeg, encoder, cached mod
 "${RUN_SH}" doctor --json
 ```
 
-List the 6 bundled minimalist studio presets:
+List the 9 bundled real-DSLR presets (authentic pre-AI camera photography with calibrated optical lens bokeh):
 
 ```bash
 "${RUN_SH}" presets --json
 ```
 
-Bundled preset IDs:
-- `warm-minimalist-office` (default) — Bright warm plaster studio wall with blurred oak shelf & soft greenery
-- `nordic-wood-slats` — Scandinavian light-oak acoustic wood slats over matte felt
-- `soft-architectural-loft` — Airy sunlit limewash wall with soft linen window light
-- `cozy-bookshelf-bokeh` — Recessed neutral oak shelving + warm lamp glow in creamy bokeh
-- `studio-warm-gradient` — Clean matte warm greige photography studio seamless backdrop
-- `studio-cool-slate` — Executive matte cool slate blue-grey seamless backdrop
+Bundled preset IDs (all real 2560×1440 photographs, auto-styled with resolution-scaled f/2.0 optical bokeh):
+- `executive-walnut-office` (default) — Real high-rise executive office with walnut bookshelf & natural window light
+- `sunlit-home-shelves` — Real bright home-office wall shelving with authentic books & daylight
+- `modern-glass-office` — Real sleek glass-walled architectural office with warm lounge lamp
+- `minimalist-plant-room` — Real bright matte apartment wall framed by indoor ficus tree & reading lamp
+- `cozy-modern-apartment` — Real contemporary apartment living room with daylight windows & charcoal shelves
+- `modern-living-room` — Real sunlit high-ceiling home interior with warm oak staircase
+- `sunlit-bookcase` — Real warm wooden bookcase with afternoon diagonal sunbeam
+- `classic-warm-library` — Real classic study library with floor-to-ceiling books & warm ambient lighting
+- `corner-office-view` — Real sunlit corner executive office with panoramic city/mountain windows
 
-Users can also pass any custom image (`.jpg`, `.png`, `.webp`) or looping video (`.mp4`, `.mov`) path to `--bg`.
+Users can also pass any custom image (`.jpg`, `.png`, `.webp`) or looping video (`.mp4`, `.mov`) path to `--bg`. Legacy v1.0 preset names automatically resolve to their real-photo equivalents.
 
 ### 2. Fast Preset Preview (Recommended before long batches when preset isn't chosen yet)
 
-Before rendering a large batch folder when the user hasn't picked a preset yet, generate a **2×3 labeled contact sheet across all 6 bundled presets** (~2–4 seconds — runs matting only once):
+Before rendering a large batch folder when the user hasn't picked a preset yet, generate a **3×3 labeled contact sheet across all 9 bundled real-photo presets** (~2–4 seconds — runs matting only once):
 
 ```bash
 "${RUN_SH}" preview "/path/to/video_or_folder" --all-presets --json
@@ -56,7 +59,7 @@ Before rendering a large batch folder when the user hasn't picked a preset yet, 
 Or generate a single side-by-side **Before | After** check for a chosen preset:
 
 ```bash
-"${RUN_SH}" preview "/path/to/video.mp4" --bg warm-minimalist-office --json
+"${RUN_SH}" preview "/path/to/video.mp4" --bg executive-walnut-office --json
 ```
 
 Inspect the generated preview image with `read_file` to verify clean hair/shoulder edges and natural lighting balance, and show the user the preview file path so they can confirm or pick a preset.
@@ -67,7 +70,7 @@ Render an entire folder of videos (or a single file, or multiple paths) automati
 
 ```bash
 "${RUN_SH}" render "/path/to/raw_videos_folder" \
-  --bg warm-minimalist-office \
+  --bg executive-walnut-office \
   --output "/path/to/output_folder" \
   --json
 ```
@@ -84,9 +87,9 @@ Key flags for headless batch runs:
   - `--matte-max-side 1920` (default): For 4K (`3840×2160`) footage, runs the ONNX matte at 1080p and composites onto **100% full native 4K camera pixels** (~5× faster and ~5× less RAM with virtually identical edges). Pass `--matte-max-side 0` only to force full-4K ONNX.
   - `--threads <N>`: Limit CPU threads if the user wants to keep their laptop cool/quiet during background batches (e.g., `--threads 4`).
 - **Look fine-tuning** (if the user wants tweaks after previewing):
-  - `--bg-blur <0..25>`: Add extra soft depth-of-field bokeh to the backdrop (presets already have natural camera bokeh, so `0` is default).
-  - `--bg-brightness <0.7..1.3>`: Match backdrop brightness to the speaker's room lighting (e.g. `1.08` for very bright rooms, `0.92` for moodier rooms).
-  - `--bg-zoom <1.0..1.4>`: Punch in subtly on the backdrop.
+  - `--bg-blur <0..25>`: Override the automatic DSLR optical bokeh radius (1080p-scaled, e.g. `0` for completely sharp, `3.5` for natural f/2.0 lens blur, `8` for heavy creamy bokeh).
+  - `--bg-brightness <0.7..1.3>`: Override exposure to match the speaker's room lighting (e.g. `1.08` brighter, `0.92` moodier).
+  - `--bg-zoom <1.0..1.4>`: Override framing zoom into the backdrop center.
   - `--edge-tightness <-1.0..1.0>`: Positive values tighten the cutout slightly; negative values soften wispy hair edges.
 
 ## Running & Monitoring Long Batch Jobs

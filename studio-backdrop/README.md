@@ -10,13 +10,16 @@ Built specifically to run locally and cleanly on **macOS Intel (`x86_64`)** (as 
 
 1. **Untouched Voice (`ffmpeg -c:a copy`)**: Copies your original audio stream byte-for-byte directly into the output `.mp4` — zero re-encoding, identical voice and sync.
 2. **Untouched Speaker Pixels**: Uses **Robust Video Matting (RVM MobileNetV3 ONNX)** — a temporal recurrent matting model that eliminates frame-to-frame edge flicker. Inside your silhouette (`alpha >= 0.98`), the output keeps **100% original camera pixels**; only the thin 1–3px semi-transparent hair/shoulder boundary uses RVM's color-de-spilled foreground + white-wall halo cleanup.
-3. **6 Bundled Minimalist Studio Presets (1920×1080)**:
-   - `warm-minimalist-office` *(default)* — Bright warm plaster wall, blurred oak shelf, soft greenery
-   - `nordic-wood-slats` — Scandinavian light-oak acoustic wood slats over matte felt
-   - `soft-architectural-loft` — Sunlit sand/ivory limewash wall with diffused linen daylight
-   - `cozy-bookshelf-bokeh` — Contemporary recessed oak shelving & warm lamp in creamy bokeh
-   - `studio-warm-gradient` — Minimalist warm greige seamless studio cyclorama
-   - `studio-cool-slate` — Executive matte cool slate seamless studio backdrop
+3. **9 Bundled Real-DSLR Office, Study & Home-Studio Photographs (2560×1440 QHD)** — 100% genuine real-camera photography (zero AI-generated rooms; see [CREDITS.md](assets/backgrounds/CREDITS.md)), each automatically paired with resolution-scaled f/2.0 optical bokeh so 1080p and 4K footage look genuinely shot on location:
+   - `executive-walnut-office` *(default)* — High-rise executive office with walnut bookshelf & natural window light
+   - `sunlit-home-shelves` — Bright lived-in home-office wall shelving with real books & daylight
+   - `modern-glass-office` — Sleek architectural glass-walled office with warm lounge lamp
+   - `minimalist-plant-room` — Bright matte apartment wall with real indoor ficus tree & reading lamp
+   - `cozy-modern-apartment` — Contemporary sunlit apartment living room with charcoal shelving
+   - `modern-living-room` — High-ceiling sunlit home interior with warm oak staircase
+   - `sunlit-bookcase` — Warm wooden bookcase with real books & afternoon diagonal sunbeam
+   - `classic-warm-library` — Classic floor-to-ceiling study library with warm ambient light
+   - `corner-office-view` — Sunlit corner executive office with panoramic city & mountain windows
    - *(Also supports any custom `.jpg`/`.png`/`.webp` image or looping `.mp4`/`.mov` background via `--bg /path/to/file`.)*
 
 ---
@@ -47,9 +50,9 @@ Built specifically to run locally and cleanly on **macOS Intel (`x86_64`)** (as 
 
 Just talk to Antigravity naturally:
 
-- *"Preview all studio presets on `~/Movies/talk_01.mp4` so I can pick one."*
-- *"Batch replace the white-wall background for all videos in `~/Movies/raw_takes/` using `nordic-wood-slats`."*
-- *"Re-render `~/Movies/raw_takes/` with `warm-minimalist-office`, slightly softer background (`--bg-blur 4`), and fast mode."*
+- *"Preview all 9 real-photo presets on `~/Movies/talk_01.mp4` so I can pick one."*
+- *"Batch replace the white-wall background for all videos in `~/Movies/raw_takes/` using `executive-walnut-office`."*
+- *"Re-render `~/Movies/raw_takes/` with `sunlit-home-shelves` and extra soft bokeh (`--bg-blur 6`)."*
 
 ---
 
@@ -64,15 +67,15 @@ You can also run it directly from Terminal without opening Antigravity:
 # List bundled presets
 ~/.gemini/config/plugins/studio-backdrop/run.sh presets
 
-# Generate a 2x3 contact sheet of ALL 6 presets on 1 video (~3 seconds)
+# Generate a 3x3 contact sheet of ALL 9 real-photo presets on 1 video (~3 seconds)
 ~/.gemini/config/plugins/studio-backdrop/run.sh preview ~/Movies/raw_takes/ --all-presets
 
 # Batch-render an entire folder of videos automatically (outputs to ~/Movies/raw_takes/processed/)
-~/.gemini/config/plugins/studio-backdrop/run.sh render ~/Movies/raw_takes/ --bg warm-minimalist-office
+~/.gemini/config/plugins/studio-backdrop/run.sh render ~/Movies/raw_takes/ --bg executive-walnut-office
 
 # Fast Intel-CPU batch mode with custom output folder & recursive scan
 ~/.gemini/config/plugins/studio-backdrop/run.sh render ~/Movies/raw_takes/ \
-  --bg nordic-wood-slats \
+  --bg sunlit-home-shelves \
   --speed fast \
   --recursive \
   --output ~/Movies/studio_exports/

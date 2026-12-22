@@ -19,18 +19,20 @@ from studio_backdrop.presets import load_presets, resolve_background
 class TestPresetsAndCompositing(unittest.TestCase):
     def test_bundled_presets_exist(self) -> None:
         presets = load_presets()
-        self.assertEqual(len(presets), 6)
+        self.assertEqual(len(presets), 9)
         ids = {p.id for p in presets}
-        self.assertIn("warm-minimalist-office", ids)
-        self.assertIn("nordic-wood-slats", ids)
-        self.assertIn("studio-cool-slate", ids)
+        self.assertIn("executive-walnut-office", ids)
+        self.assertIn("sunlit-home-shelves", ids)
+        self.assertIn("modern-glass-office", ids)
         for p in presets:
             self.assertTrue(p.path.is_file(), f"Missing preset file: {p.path}")
 
     def test_preset_resolution_variants(self) -> None:
-        r1 = resolve_background("warm-minimalist-office")
-        r2 = resolve_background("WARM_MINIMALIST_OFFICE")
+        r1 = resolve_background("executive-walnut-office")
+        r2 = resolve_background("EXECUTIVE_WALNUT_OFFICE")
+        r3 = resolve_background("cozy-bookshelf-bokeh")  # legacy alias still works
         self.assertEqual(r1.path, r2.path)
+        self.assertEqual(r1.path, r3.path)
         self.assertFalse(r1.is_video)
         with self.assertRaises(ValueError):
             resolve_background("nonexistent-preset-xyz")
@@ -96,7 +98,7 @@ class TestEndToEndBatchAndAudioIntegrity(unittest.TestCase):
 
             # 1. Batch render both clips
             opts = RenderOptions(
-                background="studio-cool-slate",
+                background="executive-walnut-office",
                 speed="fast",
                 quiet=True,
                 skip_existing=True,
@@ -112,7 +114,7 @@ class TestEndToEndBatchAndAudioIntegrity(unittest.TestCase):
             self.assertEqual(prog["status"], "completed")
             self.assertEqual(prog["percent"], 100.0)
 
-            out1 = out_dir / "take_01_studio-cool-slate.mp4"
+            out1 = out_dir / "take_01_executive-walnut-office.mp4"
             self.assertTrue(out1.is_file())
             out_info = probe_video(out1)
             self.assertTrue(out_info.has_audio)
@@ -146,7 +148,7 @@ class TestEndToEndBatchAndAudioIntegrity(unittest.TestCase):
             preview_path = tmp_dir / "sheet.jpg"
             prev = generate_preview(raw_dir, preview_path, all_presets=True, options=opts)
             self.assertTrue(Path(prev["output_path"]).is_file())
-            self.assertEqual(len(prev["presets_rendered"]), 6)
+            self.assertEqual(len(prev["presets_rendered"]), 9)
 
 
 if __name__ == "__main__":

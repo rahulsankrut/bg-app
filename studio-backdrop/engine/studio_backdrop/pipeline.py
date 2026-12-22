@@ -28,6 +28,8 @@ from .matte import MatteConfig, RVMMattingEngine, composite_frame
 from .presets import (
     BackgroundProvider,
     ResolvedBackground,
+    effective_style,
+    get_default_preset_id,
     load_presets,
     prepare_static_background_pil,
     resolve_background,
@@ -39,12 +41,12 @@ PROGRESS_FILENAME = ".studio_backdrop_progress.json"
 
 @dataclass
 class RenderOptions:
-    background: str = "warm-minimalist-office"
+    background: str = "executive-walnut-office"
     speed: str = "balanced"
     matte_max_side: int = 1920
-    bg_blur: float = 0.0
-    bg_brightness: float = 1.0
-    bg_zoom: float = 1.0
+    bg_blur: Optional[float] = None         # None = use each preset's calibrated DSLR depth-of-field
+    bg_brightness: Optional[float] = None   # None = use each preset's balanced exposure
+    bg_zoom: Optional[float] = None         # None = use each preset's calibrated framing
     edge_tightness: float = 0.0
     white_despill: bool = True
     crf: int = 19
@@ -685,7 +687,7 @@ def render_batch(
 def generate_preview(
     input_path: Path,
     output_path: Path,
-    background: str = "warm-minimalist-office",
+    background: str = "executive-walnut-office",
     all_presets: bool = False,
     timestamp_sec: Optional[float] = None,
     options: Optional[RenderOptions] = None,
@@ -748,13 +750,17 @@ def generate_preview(
         draw = ImageDraw.Draw(sheet)
 
         for idx, preset in enumerate(presets):
+            resolved_p = ResolvedBackground(label=preset.id, path=preset.path, is_video=False, preset=preset)
+            eff_blur, eff_bright, eff_zoom = effective_style(
+                resolved_p, blur=opts.bg_blur, brightness=opts.bg_brightness, zoom=opts.bg_zoom
+            )
             bg_img = prepare_static_background_pil(
                 preset.path,
                 info.width,
                 info.height,
-                blur=opts.bg_blur,
-                brightness=opts.bg_brightness,
-                zoom=opts.bg_zoom,
+                blur=eff_blur,
+                brightness=eff_bright,
+                zoom=eff_zoom,
             )
             comp_pil = composite_frame(
                 target_frame,
@@ -785,6 +791,9 @@ def generate_preview(
         }
 
     resolved_bg = resolve_background(background)
+    eff_blur, eff_bright, eff_zoom = effective_style(
+        resolved_bg, blur=opts.bg_blur, brightness=opts.bg_brightness, zoom=opts.bg_zoom
+    )
     if resolved_bg.is_video:
         bg_info = probe_video(resolved_bg.path)
         bg_frames = extract_sample_frames(resolved_bg.path, bg_info, timestamp_sec=0.0, count=1)
@@ -792,18 +801,18 @@ def generate_preview(
             Image.fromarray(bg_frames[0]),
             info.width,
             info.height,
-            blur=opts.bg_blur,
-            brightness=opts.bg_brightness,
-            zoom=opts.bg_zoom,
+            blur=eff_blur,
+            brightness=eff_bright,
+            zoom=eff_zoom,
         )
     else:
         bg_img = prepare_static_background_pil(
             resolved_bg.path,
             info.width,
             info.height,
-            blur=opts.bg_blur,
-            brightness=opts.bg_brightness,
-            zoom=opts.bg_zoom,
+            blur=eff_blur,
+            brightness=eff_bright,
+            zoom=eff_zoom,
         )
 
     comp_pil = composite_frame(

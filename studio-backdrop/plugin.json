@@ -1,13 +1,13 @@
 {
   "name": "studio-backdrop",
   "displayName": "Studio Backdrop",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "repository": "https://github.com/rahulsankrut/bg-app",
-  "description": "Batch-replace plain white-wall video backgrounds with minimalist studio presets while keeping the speaker and original audio completely untouched. Runs locally on macOS (Intel & Apple Silicon), Linux, and Windows.",
+  "description": "Batch-replace plain white-wall video backgrounds with 9 authentic real-DSLR office, study, and home-studio photographs (with automatic DSLR lens bokeh) while keeping the speaker and original audio completely untouched. Runs locally on macOS (Intel & Apple Silicon), Linux, and Windows.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Preview all studio presets on my video so I can pick one",
-    "Batch replace the white-wall background for all videos in this folder using warm-minimalist-office",
-    "Check my laptop setup and list available studio backdrop presets"
+    "Preview all 9 real-photo presets on my video so I can pick one",
+    "Batch replace the white-wall background for all videos in this folder using executive-walnut-office",
+    "Check my laptop setup and list available real-photo backdrop presets"
   ]
 }

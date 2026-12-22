@@ -1,4 +1,4 @@
-"""Bundled minimalist studio preset catalog and background frame preparation."""
+"""Bundled real-DSLR studio/office preset catalog and background frame preparation."""
 
 from __future__ import annotations
 
@@ -24,6 +24,10 @@ class Preset:
     description: str
     lighting: str
     filename: str
+    default_blur: float = 3.5
+    default_brightness: float = 1.0
+    default_zoom: float = 1.0
+    source: str = ""
 
     @property
     def path(self) -> Path:
@@ -38,11 +42,20 @@ class ResolvedBackground:
     preset: Optional[Preset] = None
 
 
-def load_presets() -> list[Preset]:
+def _load_catalog_raw() -> dict:
     catalog_path = BACKGROUNDS_DIR / "presets.json"
     if not catalog_path.is_file():
-        return []
-    raw = json.loads(catalog_path.read_text(encoding="utf-8"))
+        return {}
+    return json.loads(catalog_path.read_text(encoding="utf-8"))
+
+
+def get_default_preset_id() -> str:
+    raw = _load_catalog_raw()
+    return str(raw.get("default") or "executive-walnut-office")
+
+
+def load_presets() -> list[Preset]:
+    raw = _load_catalog_raw()
     presets: list[Preset] = []
     for item in raw.get("presets", []):
         p = Preset(
@@ -51,6 +64,10 @@ def load_presets() -> list[Preset]:
             description=item["description"],
             lighting=item.get("lighting", "balanced daylight"),
             filename=item["filename"],
+            default_blur=float(item.get("default_blur", 3.5)),
+            default_brightness=float(item.get("default_brightness", 1.0)),
+            default_zoom=float(item.get("default_zoom", 1.0)),
+            source=str(item.get("source", "")),
         )
         if p.path.is_file():
             presets.append(p)
@@ -58,16 +75,20 @@ def load_presets() -> list[Preset]:
 
 
 def resolve_background(spec: str) -> ResolvedBackground:
-    """Resolve either a bundled preset ID or a custom image/video file path."""
+    """Resolve either a bundled preset ID (or legacy alias) or a custom image/video file path."""
+    raw = _load_catalog_raw()
+    aliases: dict[str, str] = {
+        k.lower(): v for k, v in (raw.get("aliases") or {}).items()
+    }
     presets = {p.id: p for p in load_presets()}
-    if spec in presets:
-        p = presets[spec]
-        return ResolvedBackground(label=p.id, path=p.path, is_video=False, preset=p)
 
-    # Case-insensitive or underscore-tolerant preset match
     norm = spec.strip().lower().replace("_", "-")
     if norm in presets:
         p = presets[norm]
+        return ResolvedBackground(label=p.id, path=p.path, is_video=False, preset=p)
+
+    if norm in aliases and aliases[norm] in presets:
+        p = presets[aliases[norm]]
         return ResolvedBackground(label=p.id, path=p.path, is_video=False, preset=p)
 
     candidate = Path(spec).expanduser()
@@ -89,6 +110,24 @@ def resolve_background(spec: str) -> ResolvedBackground:
     )
 
 
+def effective_style(
+    resolved: ResolvedBackground,
+    blur: Optional[float] = None,
+    brightness: Optional[float] = None,
+    zoom: Optional[float] = None,
+) -> tuple[float, float, float]:
+    """Resolve user overrides vs per-preset calibrated DSLR optical defaults."""
+    if resolved.preset is not None:
+        eff_blur = resolved.preset.default_blur if blur is None else float(blur)
+        eff_bright = resolved.preset.default_brightness if brightness is None else float(brightness)
+        eff_zoom = resolved.preset.default_zoom if zoom is None else float(zoom)
+    else:
+        eff_blur = 0.0 if blur is None else float(blur)
+        eff_bright = 1.0 if brightness is None else float(brightness)
+        eff_zoom = 1.0 if zoom is None else float(zoom)
+    return max(0.0, eff_blur), max(0.2, eff_bright), max(1.0, eff_zoom)
+
+
 def _cover_crop_resize(img: Image.Image, target_w: int, target_h: int, zoom: float = 1.0) -> Image.Image:
     """Aspect-preserving center cover-crop + Lanczos resize (zero stretching)."""
     img = img.convert("RGB")
@@ -99,11 +138,9 @@ def _cover_crop_resize(img: Image.Image, target_w: int, target_h: int, zoom: flo
     src_aspect = src_w / src_h
 
     if src_aspect > target_aspect:
-        # Source is wider -> match height, crop width
         crop_h = src_h / zoom
         crop_w = crop_h * target_aspect
     else:
-        # Source is taller -> match width, crop height
         crop_w = src_w / zoom
         crop_h = crop_w / target_aspect
 
@@ -121,10 +158,15 @@ def style_background_pil_image(
     brightness: float = 1.0,
     zoom: float = 1.0,
 ) -> Image.Image:
-    """Return styled RGB PIL Image of exact size (target_w, target_h)."""
+    """Return styled RGB PIL Image of exact size (target_w, target_h).
+
+    Blur radius is defined in 1080p-equivalent pixels and automatically scaled by
+    `target_h / 1080` so 720p, 1080p, and 4K videos receive identical optical bokeh.
+    """
     fitted = _cover_crop_resize(img, target_w, target_h, zoom=zoom)
     if blur and blur > 0.0:
-        fitted = fitted.filter(ImageFilter.GaussianBlur(radius=float(blur)))
+        scaled_radius = float(blur) * (target_h / 1080.0)
+        fitted = fitted.filter(ImageFilter.GaussianBlur(radius=scaled_radius))
     if brightness and abs(brightness - 1.0) > 1e-3:
         fitted = ImageEnhance.Brightness(fitted).enhance(float(brightness))
     return fitted
@@ -194,17 +236,17 @@ class BackgroundProvider:
         target_w: int,
         target_h: int,
         fps: float,
-        blur: float = 0.0,
-        brightness: float = 1.0,
-        zoom: float = 1.0,
+        blur: Optional[float] = None,
+        brightness: Optional[float] = None,
+        zoom: Optional[float] = None,
     ) -> None:
         self.resolved = resolved
         self.target_w = target_w
         self.target_h = target_h
         self.fps = fps
-        self.blur = blur
-        self.brightness = brightness
-        self.zoom = zoom
+        self.blur, self.brightness, self.zoom = effective_style(
+            resolved, blur=blur, brightness=brightness, zoom=zoom
+        )
         self._static_frame: Optional[Image.Image] = None
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._frame_bytes = target_w * target_h * 3
@@ -221,13 +263,12 @@ class BackgroundProvider:
             )
         else:
             ffmpeg_bin = find_ffmpeg()
-            # Use FFmpeg to scale/crop/loop the background video cleanly
             vf_parts = [
                 f"scale={self.target_w}:{self.target_h}:force_original_aspect_ratio=increase",
                 f"crop={self.target_w}:{self.target_h}",
             ]
             if self.blur and self.blur > 0:
-                sigma = max(0.5, float(self.blur))
+                sigma = max(0.5, float(self.blur) * (self.target_h / 1080.0))
                 vf_parts.append(f"gblur=sigma={sigma:.2f}")
             cmd = [
                 ffmpeg_bin,

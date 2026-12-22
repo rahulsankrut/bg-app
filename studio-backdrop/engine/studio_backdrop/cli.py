@@ -91,6 +91,8 @@ def _cmd_presets(args: argparse.Namespace) -> int:
             "id": p.id,
             "title": p.title,
             "lighting": p.lighting,
+            "default_blur": p.default_blur,
+            "source": p.source,
             "description": p.description,
             "path": str(p.path),
         }
@@ -99,9 +101,9 @@ def _cmd_presets(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({"presets": payload}, indent=2))
     else:
-        print("Bundled Minimalist Studio Presets:\n")
+        print("Bundled Real-DSLR Studio & Office Presets:\n")
         for p in presets:
-            print(f"  - {p.id:25s}  {p.title} ({p.lighting})")
+            print(f"  - {p.id:25s}  {p.title} ({p.lighting}, auto-bokeh={p.default_blur})")
             print(f"    {p.description}")
     return 0
 
@@ -206,8 +208,8 @@ def build_parser() -> argparse.ArgumentParser:
     def add_style_flags(p: argparse.ArgumentParser) -> None:
         p.add_argument(
             "--bg",
-            default="warm-minimalist-office",
-            help="Bundled preset ID or path to a custom image/video background.",
+            default="executive-walnut-office",
+            help="Bundled real-photo preset ID or path to a custom image/video background.",
         )
         p.add_argument(
             "--speed",
@@ -227,20 +229,20 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--bg-blur",
             type=float,
-            default=0.0,
-            help="Extra Gaussian blur radius on the background (0 = preset natural bokeh).",
+            default=None,
+            help="Override DSLR optical bokeh radius (1080p-scaled; omit for each preset's calibrated default, 0 = crisp).",
         )
         p.add_argument(
             "--bg-brightness",
             type=float,
-            default=1.0,
-            help="Background exposure multiplier (e.g. 0.9 slightly dimmer, 1.1 brighter).",
+            default=None,
+            help="Override background exposure multiplier (e.g. 0.9 slightly dimmer, 1.1 brighter).",
         )
         p.add_argument(
             "--bg-zoom",
             type=float,
-            default=1.0,
-            help="Zoom factor into background center (>= 1.0).",
+            default=None,
+            help="Override background center zoom factor (>= 1.0).",
         )
         p.add_argument(
             "--edge-tightness",
@@ -272,7 +274,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prev.add_argument(
         "--all-presets",
         action="store_true",
-        help="Render a labeled 2x3 contact sheet across all 6 bundled studio presets.",
+        help="Render a labeled 3x3 contact sheet across all 9 bundled real-photo presets.",
     )
     p_prev.add_argument(
         "--timestamp",
