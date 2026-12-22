@@ -921,8 +921,8 @@
         <div class="render-bar">
           <div class="segmented" role="group" aria-label="Render backend">
             <button class="seg-btn active" id="backendModalBtn" data-backend="modal">
-              <span>Modal L4 GPU</span>
-              <small>Fast cloud GPU</small>
+              <span>Modal GPU</span>
+              <small>L4 / T4 / A10 auto</small>
             </button>
             <button class="seg-btn" id="backendLocalBtn" data-backend="local">
               <span>Local Mac</span>
@@ -1826,7 +1826,7 @@
         costPill.textContent = "$0.00 (Local)";
       } else if (job.backend === "modal" && job.total_cost_usd !== null && job.total_cost_usd !== undefined) {
         const label = job.total_videos > 1 ? "Batch cost" : "Video cost";
-        const gpuNote = job.total_gpu_seconds > 0 ? ` (${job.total_gpu_seconds}s L4)` : "";
+        const gpuNote = job.total_gpu_seconds > 0 ? ` (${job.total_gpu_seconds}s GPU)` : "";
         costPill.className = "cost-pill";
         costPill.textContent = `${label}: ~${fmtUsd(job.total_cost_usd)}${gpuNote}`;
       } else {
@@ -1876,11 +1876,12 @@
           const driveBtn = item.gdrive_output_url
             ? `<a class="btn btn-sm" style="border-color:#a7f3d0;background:var(--green-soft);color:var(--green);" href="${escHtml(item.gdrive_output_url)}" target="_blank" rel="noopener">Open in Google Drive &#8599;</a>`
             : "";
+          const gpuTag = item.gpu_name ? escHtml(item.gpu_name) : "GPU";
           const costSuffix =
             job.backend === "local"
               ? " &bull; Local ($0.00)"
               : item.cost_usd !== null && item.cost_usd !== undefined
-              ? ` &bull; Modal L4: ${Number(item.gpu_seconds || 0).toFixed(1)}s (~${fmtUsd(item.cost_usd)})`
+              ? ` &bull; Modal ${gpuTag}: ${Number(item.gpu_seconds || 0).toFixed(1)}s (~${fmtUsd(item.cost_usd)})`
               : "";
           const savedMsg = (item.gdrive_uploaded
             ? "Uploaded to Google Drive &bull; Audio untouched (-c:a copy)"

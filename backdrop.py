@@ -24,8 +24,16 @@ VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
 
 # Official Modal per-second compute rates (USD/sec):
-#   Nvidia L4 GPU: $0.000206/s | CPU core: $0.0000131/s | RAM GiB: $0.00000222/s
-MODAL_L4_GPU_RATE_PER_SEC = 0.000206
+#   T4: $0.000150/s | L4: $0.000206/s | A10/A10G: $0.000275/s
+#   CPU core: $0.0000131/s | RAM GiB: $0.00000222/s
+MODAL_GPU_RATES_PER_SEC: dict[str, float] = {
+    "T4": 0.000150,
+    "L4": 0.000206,
+    "A10": 0.000275,
+    "A10G": 0.000275,
+}
+MODAL_GPU_FALLBACK_ORDER = ["L4", "T4", "A10"]
+MODAL_L4_GPU_RATE_PER_SEC = MODAL_GPU_RATES_PER_SEC["L4"]
 MODAL_CPU_CORE_RATE_PER_SEC = 0.0000131
 MODAL_MEM_GIB_RATE_PER_SEC = 0.00000222
 WORKER_CPU_CORES = 4
@@ -37,17 +45,42 @@ MODAL_L4_WORKER_RATE_PER_SEC = (
 )
 
 
-def estimate_modal_l4_cost(gpu_seconds: float) -> dict[str, Any]:
+def _normalize_gpu_key(gpu_name: Optional[str]) -> str:
+    raw = (gpu_name or "").upper()
+    if "T4" in raw:
+        return "T4"
+    if "A10G" in raw:
+        return "A10G"
+    if "A10" in raw:
+        return "A10"
+    if "L4" in raw:
+        return "L4"
+    return "L4"
+
+
+def estimate_modal_cost(gpu_seconds: float, gpu_name: Optional[str] = "L4") -> dict[str, Any]:
     secs = max(0.0, float(gpu_seconds))
-    usd = secs * MODAL_L4_WORKER_RATE_PER_SEC
+    gpu_key = _normalize_gpu_key(gpu_name)
+    gpu_rate = MODAL_GPU_RATES_PER_SEC.get(gpu_key, MODAL_L4_GPU_RATE_PER_SEC)
+    total_rate = (
+        gpu_rate
+        + WORKER_CPU_CORES * MODAL_CPU_CORE_RATE_PER_SEC
+        + WORKER_MEM_GIB * MODAL_MEM_GIB_RATE_PER_SEC
+    )
+    usd = secs * total_rate
     return {
-        "gpu": "L4",
+        "gpu": gpu_key,
+        "gpu_raw": gpu_name or gpu_key,
         "cpu": WORKER_CPU_CORES,
         "memory_gib": WORKER_MEM_GIB,
         "gpu_seconds": round(secs, 2),
-        "rate_per_sec": round(MODAL_L4_WORKER_RATE_PER_SEC, 8),
+        "rate_per_sec": round(total_rate, 8),
         "estimated_usd": round(usd, 5),
     }
+
+
+def estimate_modal_l4_cost(gpu_seconds: float) -> dict[str, Any]:
+    return estimate_modal_cost(gpu_seconds, "L4")
 
 
 def _to_float_or_none(val: Any) -> Optional[float]:
@@ -203,6 +236,21 @@ def render(
     gdrive_source: Optional[str] = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
+    gpu_name = "GPU"
+    try:
+        q = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if q.returncode == 0 and q.stdout.strip():
+            gpu_name = q.stdout.strip().splitlines()[0].strip()
+    except Exception:
+        pass
+    print(f"[modal] Allocated GPU worker: {gpu_name}", flush=True)
+
     if gdrive_source:
         from studio_backdrop.gdrive import download_gdrive_file
 
@@ -242,7 +290,7 @@ def render(
         cmd += ["--bg-zoom", str(bg_zoom)]
     subprocess.run(cmd, check=True)
     volume.commit()
-    return {"gpu_seconds": round(time.monotonic() - t0, 2)}
+    return {"gpu_seconds": round(time.monotonic() - t0, 2), "gpu_name": gpu_name}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -442,7 +490,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     with modal.enable_output(), modal.Volume.ephemeral() as volume:
         worker = app.function(
             image=image,
-            gpu="L4",
+            # Automatic GPU fallback: try L4 first, immediately fall back to T4 (cheaper & abundant)
+            # or A10 if L4 capacity is temporarily exhausted instead of waiting in queue.
+            gpu=MODAL_GPU_FALLBACK_ORDER,
             cpu=WORKER_CPU_CORES,
             memory=WORKER_MEM_GIB * 1024,
             timeout=10800,
@@ -467,7 +517,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 batch.put_file(custom, "/" + Path(background).name)
 
         print(
-            f"[modal] Rendering on L4 GPU (preset={label}, speed={args.speed})...",
+            f"[modal] Rendering on Modal GPU (L4 -> T4 -> A10 auto-fallback, preset={label}, speed={args.speed})...",
             flush=True,
         )
         t_remote = time.monotonic()
@@ -490,10 +540,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             if isinstance(remote_stats, dict) and remote_stats.get("gpu_seconds") is not None
             else (time.monotonic() - t_remote)
         )
-        cost_info = estimate_modal_l4_cost(gpu_secs)
+        allocated_gpu = (
+            str(remote_stats.get("gpu_name"))
+            if isinstance(remote_stats, dict) and remote_stats.get("gpu_name")
+            else "L4"
+        )
+        cost_info = estimate_modal_cost(gpu_secs, allocated_gpu)
         print(f"[modal] COST_JSON {json.dumps(cost_info)}", flush=True)
         print(
-            f"[modal] L4 GPU compute: {cost_info['gpu_seconds']:.1f}s "
+            f"[modal] {cost_info['gpu']} GPU compute: {cost_info['gpu_seconds']:.1f}s "
             f"(~${cost_info['estimated_usd']:.4f} at ${cost_info['rate_per_sec'] * 60:.3f}/min)",
             flush=True,
         )

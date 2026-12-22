@@ -301,6 +301,7 @@ class JobItemState:
     percent: float = 0.0
     render_fps: float = 0.0
     eta_sec: Optional[int] = None
+    gpu_name: Optional[str] = None
     gpu_seconds: float = 0.0
     cost_usd: Optional[float] = None
     error: Optional[str] = None
@@ -381,6 +382,7 @@ class RenderJob:
                         "percent": round(it.percent, 1),
                         "render_fps": it.render_fps,
                         "eta_sec": it.eta_sec,
+                        "gpu_name": it.gpu_name,
                         "gpu_seconds": round(it.gpu_seconds, 2),
                         "cost_usd": round(it.cost_usd, 5) if it.cost_usd is not None else None,
                         "error": it.error,
@@ -1466,7 +1468,9 @@ class AppState:
                                 cdata = json.loads(cm.group(1))
                                 gpu_s = float(cdata.get("gpu_seconds") or 0.0)
                                 est_usd = float(cdata.get("estimated_usd") or 0.0)
+                                gpu_label = str(cdata.get("gpu") or "GPU")
                                 with job._lock:
+                                    item.gpu_name = gpu_label
                                     item.gpu_seconds = round(gpu_s, 2)
                                     item.cost_usd = round(est_usd, 5)
                                 self.record_modal_spend(est_usd, gpu_s)
@@ -1485,9 +1489,16 @@ class AppState:
                                 item.eta_sec = eta_val
                                 eta_txt = f" • ETA {eta_val}s" if eta_val is not None else ""
                                 item.phase = f"Rendering {pct:.1f}% ({fps_val:.1f} fps{eta_txt})"
+                            elif "[modal] Allocated GPU worker:" in line:
+                                allocated = line.split(":", 1)[1].strip()
+                                item.gpu_name = allocated
+                                item.percent = max(item.percent, 15.0)
+                                item.phase = f"Running on {allocated}..."
+                            elif "waiting to be scheduled" in line.lower():
+                                item.phase = "Waiting for Modal GPU capacity (trying fallback GPUs)..."
                             elif "[modal] Pulling video directly from Google Drive" in line:
                                 item.percent = max(item.percent, 8.0)
-                                item.phase = "Modal L4 GPU pulling video from Google Drive..."
+                                item.phase = "Modal GPU pulling video from Google Drive..."
                             elif GDRIVE_DL_RE.search(line):
                                 gm = GDRIVE_DL_RE.search(line)
                                 if gm:
@@ -1496,9 +1507,9 @@ class AppState:
                             elif "[modal] Uploading" in line:
                                 item.percent = max(item.percent, 5.0)
                                 item.phase = "Uploading video to Modal..."
-                            elif "[modal] Rendering on L4 GPU" in line:
+                            elif "[modal] Rendering on" in line:
                                 item.percent = max(item.percent, 12.0)
-                                item.phase = "Spinning up Modal L4 GPU..."
+                                item.phase = "Acquiring Modal GPU (L4 / T4 / A10)..."
                             elif "[modal] Downloading" in line:
                                 item.percent = max(item.percent, 94.0)
                                 item.phase = "Downloading finished MP4..."
