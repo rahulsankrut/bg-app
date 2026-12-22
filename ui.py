@@ -589,9 +589,9 @@ class AppState:
             }
 
         cmd = (
-            [uvx_bin, "--from", "modal==1.7.1", "modal", "token", "new"]
+            [uvx_bin, "--python", "3.12", "--from", "modal==1.7.1", "--with", "cbor2<6", "modal", "token", "new"]
             if uvx_bin
-            else [uv_bin, "tool", "run", "--from", "modal==1.7.1", "modal", "token", "new"]
+            else [uv_bin, "tool", "run", "--python", "3.12", "--from", "modal==1.7.1", "--with", "cbor2<6", "modal", "token", "new"]
         )
 
         def _worker() -> None:
@@ -1022,6 +1022,8 @@ class AppState:
                 cmd = [
                     uv_bin,
                     "run",
+                    "--python",
+                    "3.12",
                     str(REPO_ROOT / "backdrop.py"),
                     item.input_path,
                     job.background,

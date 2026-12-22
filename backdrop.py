@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10,<3.14"
-# dependencies = ["modal==1.7.1"]
+# dependencies = ["modal==1.7.1", "cbor2<6"]
 # ///
 """Run Studio Backdrop on a Modal L4 GPU (supports local files AND Google Drive links!):
 

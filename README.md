@@ -37,7 +37,7 @@ What you get in the browser (`http://127.0.0.1:8765`):
 Link your Modal account once from the repository root:
 
 ```bash
-uvx --from 'modal==1.7.1' modal setup
+uvx --python 3.12 --from 'modal==1.7.1' --with 'cbor2<6' modal setup
 ```
 
 Then either toggle **Modal L4 GPU** inside the Web UI, or run one command per video in Terminal (supply a preset ID or custom image/video path as the optional second argument):
