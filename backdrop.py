@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10,<3.14"
+# requires-python = ">=3.11,<3.13"
 # dependencies = ["modal==1.7.1", "cbor2<6"]
 # ///
 """Run Studio Backdrop on a Modal L4 GPU (supports local files AND Google Drive links!):
@@ -241,9 +241,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         "dst.write_bytes(data)"
         '"'
     )
+    # Match the container Python minor version to the local caller so Modal's
+    # `serialized=True` function registration never hits a Python 3.11 vs 3.12 mismatch.
+    container_python = f"{sys.version_info.major}.{sys.version_info.minor}"
     image = (
         modal.Image.from_registry(
-            "nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04", add_python="3.11"
+            "nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04", add_python=container_python
         )
         .apt_install("ffmpeg")
         .pip_install(
@@ -291,11 +294,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             with volume.batch_upload() as batch:
                 batch.put_file(video_path, source_in_vol)
                 if custom:
-                    batch.put_file(custom, Path(background).name)
+                    batch.put_file(custom, "/" + Path(background).name)
         elif custom is not None:
             print(f"[modal] Uploading custom background {custom.name}...", flush=True)
             with volume.batch_upload() as batch:
-                batch.put_file(custom, Path(background).name)
+                batch.put_file(custom, "/" + Path(background).name)
 
         print(
             f"[modal] Rendering on L4 GPU (preset={label}, speed={args.speed})...",
