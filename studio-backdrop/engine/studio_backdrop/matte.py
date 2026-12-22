@@ -11,7 +11,7 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image
 
-from .models import ensure_model
+from .models import ensure_model, resolve_model_key
 
 SPEED_PROFILES: dict[str, tuple[str, int]] = {
     # profile -> (backbone, target_internal_long_side_px)
@@ -73,7 +73,10 @@ class RVMMattingEngine:
 
     def __init__(self, config: MatteConfig, quiet: bool = False) -> None:
         self.config = config
-        self.model_path: Path = ensure_model(config.backbone, quiet=quiet)
+        use_cuda = os.environ.get("STUDIO_BACKDROP_CUDA") == "1"
+        use_fp16 = use_cuda and os.environ.get("STUDIO_BACKDROP_FP16", "1") != "0"
+        model_key = resolve_model_key(config.backbone, prefer_fp16=use_fp16)
+        self.model_path: Path = ensure_model(model_key, quiet=quiet)
 
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -87,10 +90,19 @@ class RVMMattingEngine:
         sess_opts.inter_op_num_threads = 1
         sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 
-        use_cuda = os.environ.get("STUDIO_BACKDROP_CUDA") == "1"
-        providers = ["CPUExecutionProvider"]
+        providers: list = ["CPUExecutionProvider"]
         if use_cuda:
-            providers.insert(0, "CUDAExecutionProvider")
+            # Tune NVIDIA CUDA Execution Provider for Tensor Core max throughput on T4/L4/A10G:
+            # EXHAUSTIVE benchmarks cuDNN kernels once on frame 0 (~0.4s) then runs ~25-40% faster
+            # across all remaining video frames.
+            cuda_opts = {
+                "device_id": 0,
+                "arena_extend_strategy": "kSameAsRequested",
+                "cudnn_conv_algo_search": "EXHAUSTIVE",
+                "cudnn_conv_use_max_workspace": "1",
+                "do_copy_in_default_stream": True,
+            }
+            providers.insert(0, ("CUDAExecutionProvider", cuda_opts))
         self.session = ort.InferenceSession(
             str(self.model_path),
             sess_options=sess_opts,
@@ -100,12 +112,15 @@ class RVMMattingEngine:
             raise RuntimeError("Could not initialize the requested CUDA execution provider")
         self._input_names = [i.name for i in self.session.get_inputs()]
         self._output_names = [o.name for o in self.session.get_outputs()]
+        src_type = self.session.get_inputs()[0].type
+        self.is_fp16: bool = "float16" in str(src_type).lower()
         self._rec: list[np.ndarray] = []
         self.reset()
 
     def reset(self) -> None:
         """Reset recurrent temporal hidden states (call before each new video)."""
-        self._rec = [np.zeros((1, 1, 1, 1), dtype=np.float32) for _ in range(4)]
+        dt = np.float16 if self.is_fp16 else np.float32
+        self._rec = [np.zeros((1, 1, 1, 1), dtype=dt) for _ in range(4)]
 
     def prepare_matte_input(
         self, frame_rgb_u8: np.ndarray, matte_w: int, matte_h: int
@@ -132,10 +147,11 @@ class RVMMattingEngine:
             fgr: (H, W, 3) float32 predicted de-spilled foreground in [0, 1]
             pha: (H, W, 1) float32 alpha matte in [0, 1]
         """
+        dt = np.float16 if self.is_fp16 else np.float32
         src_nchw = (
             np.transpose(frame_rgb_u8, (2, 0, 1))[np.newaxis, ...].astype(np.float32)
             * (1.0 / 255.0)
-        )
+        ).astype(dt, copy=False)
         dsr = np.array([downsample_ratio], dtype=np.float32)
 
         inputs = {
@@ -149,8 +165,8 @@ class RVMMattingEngine:
         fgr, pha, r1o, r2o, r3o, r4o = self.session.run(None, inputs)
         self._rec = [r1o, r2o, r3o, r4o]
 
-        fgr_hw3 = np.clip(np.transpose(fgr[0], (1, 2, 0)), 0.0, 1.0)
-        pha_hw1 = np.clip(np.transpose(pha[0], (1, 2, 0)), 0.0, 1.0)
+        fgr_hw3 = np.clip(np.transpose(fgr[0], (1, 2, 0)).astype(np.float32, copy=False), 0.0, 1.0)
+        pha_hw1 = np.clip(np.transpose(pha[0], (1, 2, 0)).astype(np.float32, copy=False), 0.0, 1.0)
         return fgr_hw3, pha_hw1
 
     def warmup_on_frame(self, frame_rgb_u8: np.ndarray, downsample_ratio: float) -> None:

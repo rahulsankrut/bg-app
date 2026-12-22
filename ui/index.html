@@ -1058,7 +1058,7 @@
           </div>
         </div>
         <div class="muted" id="billingFootnote" style="font-size:11px;margin-top:8px;line-height:1.4;">
-          L4 GPU + 4 CPU + 8 GB RAM &approx; $0.017/min of compute (~$0.01–$0.02 per 4K clip).
+          Modal GPU (L4/T4/A10 + 2 CPU + 6 GB RAM) &approx; $0.011–$0.019/min of compute.
         </div>
       </div>
 
@@ -1220,12 +1220,12 @@
       $("creditPlan100Btn").classList.toggle("active", Math.abs(limit - 100) < 0.01);
       $("creditPlanCustomBtn").classList.toggle("active", Math.abs(limit - 30) >= 0.01 && Math.abs(limit - 100) >= 0.01);
 
-      const rateMin = Number(b.rate_per_min_usd || 0.0166);
+      const rateMin = Number(b.rate_per_min_usd || 0.0147);
       const errNote = b.configured && !b.available && b.error
         ? ` (Live Modal billing API note: ${b.error})`
         : "";
       $("billingFootnote").textContent =
-        `L4 GPU + 4 CPU + 8 GB RAM ≈ $${rateMin.toFixed(3)}/min of compute. Exact Stripe balance is always visible in Modal Billing ↗.${errNote}`;
+        `Modal GPU (L4/T4/A10 + 2 CPU + 6 GB RAM) ≈ $${rateMin.toFixed(3)}/min on L4. Exact Stripe balance is always visible in Modal Billing ↗.${errNote}`;
     }
 
     async function fetchModalBilling(forceRefresh = false) {

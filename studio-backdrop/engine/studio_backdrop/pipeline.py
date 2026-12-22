@@ -25,7 +25,7 @@ from .ffmpeg_utils import (
     find_ffmpeg,
     probe_video,
 )
-from .gpu_pipeline import CudaRVMCompositor, is_gpu_compositor_available
+from .gpu_pipeline import CudaNV12RVMCompositor, is_gpu_compositor_available
 from .matte import MatteConfig, RVMMattingEngine, composite_frame
 from .presets import (
     BackgroundProvider,
@@ -182,7 +182,8 @@ def render_single_video(
         tmp_output.unlink(missing_ok=True)
 
     # Decode stream: use NVIDIA NVDEC when available, skip no-op Lanczos scale when dimensions match,
-    # and output CFR matching the nominal FPS so audio stays locked in sync even for VFR clips.
+    # and output native NV12 on CUDA GPU (half bandwidth, zero CPU swscale!) or RGB24 on CPU.
+    raw_pix_fmt = "nv12" if use_gpu_comp else "rgb24"
     decode_cmd = [ffmpeg_bin, "-v", "error"]
     if use_cuda_dec:
         decode_cmd += ["-hwaccel", "cuda"]
@@ -193,18 +194,23 @@ def render_single_video(
     decode_cmd += [
         "-r", fps_str,
         "-f", "rawvideo",
-        "-pix_fmt", "rgb24",
+        "-pix_fmt", raw_pix_fmt,
         "pipe:1",
     ]
 
     # Encode stream: reads composited rawvideo from stdin (input 0) and copies
     # original audio directly from input_path (input 1) without touching the voice.
+    color_tags = (
+        ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+        if use_gpu_comp
+        else []
+    )
     encode_cmd = [
         ffmpeg_bin,
         "-y",
         "-v", "error",
         "-f", "rawvideo",
-        "-pix_fmt", "rgb24",
+        "-pix_fmt", raw_pix_fmt,
         "-s", f"{info.width}x{info.height}",
         "-r", fps_str,
         "-i", "pipe:0",
@@ -212,13 +218,15 @@ def render_single_video(
         "-map", "0:v:0",
         *audio_args,
         *enc_args,
+        *color_tags,
         "-video_track_timescale", "90000",
         "-movflags", "+faststart",
         str(tmp_output),
     ]
 
     if not options.quiet:
-        comp_mode = "cuda-torch-iobinding" if use_gpu_comp else "cpu-pillow"
+        prec = "fp16" if getattr(engine, "is_fp16", False) else "fp32"
+        comp_mode = f"cuda-nv12-{prec}-iobinding" if use_gpu_comp else f"cpu-pillow-{prec}"
         dec_mode = "cuda-nvdec" if use_cuda_dec else "cpu"
         print(
             f"[studio-backdrop] Pipeline: {info.width}x{info.height} -> matte {matte_w}x{matte_h} "
@@ -227,7 +235,7 @@ def render_single_video(
             flush=True,
         )
 
-    frame_bytes = info.width * info.height * 3
+    frame_bytes = (info.width * info.height * 3) // 2 if use_gpu_comp else (info.width * info.height * 3)
     engine.reset()
 
     t0 = time.monotonic()
@@ -259,9 +267,11 @@ def render_single_video(
         },
     )
 
-    q_depth = 4 if use_gpu_comp else 2
-    read_q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=q_depth)
-    write_q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=q_depth)
+    ring_size = 6 if use_gpu_comp else 2
+    read_q: queue.Queue = queue.Queue(maxsize=ring_size)
+    write_q: queue.Queue = queue.Queue(maxsize=ring_size)
+    in_free_q: queue.Queue = queue.Queue(maxsize=ring_size)
+    out_free_q: queue.Queue = queue.Queue(maxsize=ring_size)
     stop_event = threading.Event()
     worker_errors: list[Exception] = []
 
@@ -272,7 +282,7 @@ def render_single_video(
             except queue.Empty:
                 break
 
-    def _put_with_stop(q: queue.Queue, item: Optional[bytes]) -> bool:
+    def _put_with_stop(q: queue.Queue, item) -> bool:
         while not stop_event.is_set():
             try:
                 q.put(item, timeout=0.1)
@@ -280,6 +290,24 @@ def render_single_video(
             except queue.Full:
                 continue
         return False
+
+    def _get_with_stop(q: queue.Queue):
+        while not stop_event.is_set():
+            try:
+                return q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+        return None
+
+    def _read_exact_into(stream, mv: memoryview) -> bool:
+        total = len(mv)
+        offset = 0
+        while offset < total:
+            n = stream.readinto(mv[offset:])
+            if not n:
+                return False
+            offset += n
+        return True
 
     try:
         with BackgroundProvider(
@@ -291,9 +319,9 @@ def render_single_video(
             brightness=options.bg_brightness,
             zoom=options.bg_zoom,
         ) as bg_provider:
-            gpu_comp: Optional[CudaRVMCompositor] = None
+            gpu_comp: Optional[CudaNV12RVMCompositor] = None
             if use_gpu_comp:
-                gpu_comp = CudaRVMCompositor(
+                gpu_comp = CudaNV12RVMCompositor(
                     engine=engine,
                     full_w=info.width,
                     full_h=info.height,
@@ -303,7 +331,11 @@ def render_single_video(
                     white_despill=options.white_despill,
                     edge_tightness=options.edge_tightness,
                     static_bg_pil=bg_provider._static_frame,
+                    ring_size=ring_size,
                 )
+                for s in range(ring_size):
+                    in_free_q.put(s)
+                    out_free_q.put(s)
 
             dec_proc = subprocess.Popen(
                 decode_cmd,
@@ -323,12 +355,24 @@ def render_single_video(
             def _reader_worker() -> None:
                 try:
                     assert dec_proc is not None and dec_proc.stdout is not None
-                    while not stop_event.is_set():
-                        raw = dec_proc.stdout.read(frame_bytes)
-                        if not raw or len(raw) < frame_bytes:
-                            break
-                        if not _put_with_stop(read_q, raw):
-                            break
+                    if gpu_comp is not None:
+                        while not stop_event.is_set():
+                            slot = _get_with_stop(in_free_q)
+                            if slot is None:
+                                break
+                            if not _read_exact_into(dec_proc.stdout, gpu_comp.pin_in_views[slot]):
+                                in_free_q.put(slot)
+                                break
+                            if not _put_with_stop(read_q, slot):
+                                in_free_q.put(slot)
+                                break
+                    else:
+                        while not stop_event.is_set():
+                            raw = dec_proc.stdout.read(frame_bytes)
+                            if not raw or len(raw) < frame_bytes:
+                                break
+                            if not _put_with_stop(read_q, raw):
+                                break
                 except Exception as exc:
                     worker_errors.append(exc)
                     stop_event.set()
@@ -342,11 +386,19 @@ def render_single_video(
             def _writer_worker() -> None:
                 try:
                     assert enc_proc is not None and enc_proc.stdin is not None
-                    while True:
-                        chunk = write_q.get()
-                        if chunk is None:
-                            break
-                        enc_proc.stdin.write(chunk)
+                    if gpu_comp is not None:
+                        while True:
+                            slot = write_q.get()
+                            if slot is None:
+                                break
+                            enc_proc.stdin.write(gpu_comp.pin_out_views[slot])
+                            out_free_q.put(slot)
+                    else:
+                        while True:
+                            chunk = write_q.get()
+                            if chunk is None:
+                                break
+                            enc_proc.stdin.write(chunk)
                 except Exception as exc:
                     worker_errors.append(exc)
                     stop_event.set()
@@ -364,15 +416,23 @@ def render_single_video(
 
             last_log = t0
             while True:
-                raw = read_q.get()
-                if raw is None or stop_event.is_set():
+                item_in = read_q.get()
+                if item_in is None or stop_event.is_set():
                     break
 
                 if gpu_comp is not None:
+                    out_slot = _get_with_stop(out_free_q)
+                    if out_slot is None:
+                        in_free_q.put(item_in)
+                        break
                     dyn_bg = bg_provider.next_frame() if resolved_bg.is_video else None
-                    out_bytes = gpu_comp.process_frame_bytes(raw, dynamic_bg_pil=dyn_bg)
+                    gpu_comp.process_slot(item_in, out_slot, dynamic_bg_pil=dyn_bg)
+                    in_free_q.put(item_in)
+                    if not _put_with_stop(write_q, out_slot):
+                        out_free_q.put(out_slot)
+                        break
                 else:
-                    frame = np.frombuffer(raw, dtype=np.uint8).reshape(
+                    frame = np.frombuffer(item_in, dtype=np.uint8).reshape(
                         (info.height, info.width, 3)
                     )
                     matte_in = engine.prepare_matte_input(frame, matte_w, matte_h)
@@ -392,10 +452,8 @@ def render_single_video(
                         return_pil=True,
                     )
                     assert isinstance(comp_pil, Image.Image)
-                    out_bytes = comp_pil.tobytes()
-
-                if not _put_with_stop(write_q, out_bytes):
-                    break
+                    if not _put_with_stop(write_q, comp_pil.tobytes()):
+                        break
                 frames_done += 1
 
                 now = time.monotonic()
@@ -538,6 +596,8 @@ def render_single_video(
         stop_event.set()
         _drain_queue(read_q)
         _drain_queue(write_q)
+        _drain_queue(in_free_q)
+        _drain_queue(out_free_q)
         for proc in (dec_proc, enc_proc):
             if proc is not None:
                 if proc.poll() is None:

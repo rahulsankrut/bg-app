@@ -365,13 +365,13 @@ def choose_video_encoder(ffmpeg_bin: str, prefer_hw: bool = True, crf: int = 19)
                 "-rc", "vbr",
                 "-cq", str(crf),
                 "-b:v", "0",
-                "-pix_fmt", "yuv420p",
+                "-pix_fmt", "nv12",
             ],
             [
                 "-c:v", "h264_nvenc",
                 "-preset", "fast",
                 "-cq", str(crf),
-                "-pix_fmt", "yuv420p",
+                "-pix_fmt", "nv12",
             ],
         ):
             nvenc_probe = subprocess.run(

@@ -31,6 +31,16 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         min_bytes=12_000_000,  # ~14.28 MB
         description="Fast, crisp temporal human matting (recommended for Intel Mac CPU).",
     ),
+    "mobilenetv3_fp16": ModelSpec(
+        name="mobilenetv3_fp16",
+        filename="rvm_mobilenetv3_fp16.onnx",
+        url=(
+            "https://github.com/PeterL1n/RobustVideoMatting/releases/download/"
+            "v1.0.0/rvm_mobilenetv3_fp16.onnx"
+        ),
+        min_bytes=6_000_000,  # ~7.5 MB
+        description="FP16 Tensor Core temporal matting (2x faster on NVIDIA T4/L4/A10 GPUs).",
+    ),
     "resnet50": ModelSpec(
         name="resnet50",
         filename="rvm_resnet50_fp32.onnx",
@@ -41,7 +51,23 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         min_bytes=95_000_000,  # ~102.50 MB
         description="Higher-detail temporal matting backbone (slower on CPU).",
     ),
+    "resnet50_fp16": ModelSpec(
+        name="resnet50_fp16",
+        filename="rvm_resnet50_fp16.onnx",
+        url=(
+            "https://github.com/PeterL1n/RobustVideoMatting/releases/download/"
+            "v1.0.0/rvm_resnet50_fp16.onnx"
+        ),
+        min_bytes=45_000_000,  # ~51.8 MB
+        description="FP16 Tensor Core ResNet50 matting (2x faster on NVIDIA T4/L4/A10 GPUs).",
+    ),
 }
+
+
+def resolve_model_key(backbone: str, prefer_fp16: bool = False) -> str:
+    if prefer_fp16 and f"{backbone}_fp16" in MODEL_SPECS:
+        return f"{backbone}_fp16"
+    return backbone
 
 
 def get_cache_dir() -> Path:

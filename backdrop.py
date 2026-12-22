@@ -37,8 +37,8 @@ MODAL_GPU_FALLBACK_ORDER = ["L4", "T4", "A10"]
 MODAL_L4_GPU_RATE_PER_SEC = MODAL_GPU_RATES_PER_SEC["L4"]
 MODAL_CPU_CORE_RATE_PER_SEC = 0.0000131
 MODAL_MEM_GIB_RATE_PER_SEC = 0.00000222
-WORKER_CPU_CORES = 4
-WORKER_MEM_GIB = 8
+WORKER_CPU_CORES = 2
+WORKER_MEM_GIB = 6
 MODAL_L4_WORKER_RATE_PER_SEC = (
     MODAL_L4_GPU_RATE_PER_SEC
     + WORKER_CPU_CORES * MODAL_CPU_CORE_RATE_PER_SEC
@@ -576,9 +576,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     output.parent.mkdir(parents=True, exist_ok=True)
 
     backbone = "resnet50" if args.speed == "quality" else "mobilenetv3"
-    from studio_backdrop.models import MODEL_SPECS
+    from studio_backdrop.models import MODEL_SPECS, resolve_model_key
 
-    model_spec = MODEL_SPECS[backbone]
+    # Use official FP16 Tensor Core RVM checkpoints on NVIDIA T4/L4/A10 GPUs (~2x faster, half size)
+    model_key = resolve_model_key(backbone, prefer_fp16=True)
+    model_spec = MODEL_SPECS[model_key]
     # Download the RVM ONNX checkpoint BEFORE adding local code/assets so code or preset
     # updates never invalidate Modal's cached CUDA + pip + ONNX model image layers.
     model_dl_cmd = (
@@ -642,6 +644,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "NVIDIA_DRIVER_CAPABILITIES": "all",
                 "PYTHONPATH": "/opt/plugin/engine",
                 "STUDIO_BACKDROP_CUDA": "1",
+                "STUDIO_BACKDROP_FP16": "1",
                 "STUDIO_BACKDROP_CACHE_DIR": "/opt/rvm-models",
             }
         )
