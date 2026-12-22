@@ -283,7 +283,7 @@ def _probe_with_ffmpeg(ffmpeg_bin: str, video_path: Path) -> VideoInfo:
 
 
 def choose_video_encoder(ffmpeg_bin: str, prefer_hw: bool = True, crf: int = 19) -> list[str]:
-    """Choose best H.264 encoder (macOS VideoToolbox when working, else fast libx264)."""
+    """Choose best H.264 encoder (VideoToolbox on macOS, NVENC on CUDA Linux, else fast libx264)."""
     if prefer_hw and os.uname().sysname == "Darwin":
         # Probe at 256x256 (Intel QuickSync VideoToolbox rejects tiny 64x64 test frames!)
         probe_cmd = [
@@ -307,6 +307,28 @@ def choose_video_encoder(ffmpeg_bin: str, prefer_hw: bool = True, crf: int = 19)
                 "-c:v", "h264_videotoolbox",
                 "-q:v", str(vt_q),
                 "-allow_sw", "1",
+                "-pix_fmt", "yuv420p",
+            ]
+
+    if prefer_hw and os.environ.get("STUDIO_BACKDROP_CUDA") == "1":
+        nvenc_probe = subprocess.run(
+            [
+                ffmpeg_bin, "-v", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.05",
+                "-frames:v", "1",
+                "-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(crf),
+                "-pix_fmt", "yuv420p", "-f", "null", "-",
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if nvenc_probe.returncode == 0:
+            return [
+                "-c:v", "h264_nvenc",
+                "-preset", "p4",
+                "-rc", "vbr",
+                "-cq", str(crf),
+                "-b:v", "0",
                 "-pix_fmt", "yuv420p",
             ]
 

@@ -87,11 +87,17 @@ class RVMMattingEngine:
         sess_opts.inter_op_num_threads = 1
         sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 
+        use_cuda = os.environ.get("STUDIO_BACKDROP_CUDA") == "1"
+        providers = ["CPUExecutionProvider"]
+        if use_cuda:
+            providers.insert(0, "CUDAExecutionProvider")
         self.session = ort.InferenceSession(
             str(self.model_path),
             sess_options=sess_opts,
-            providers=["CPUExecutionProvider"],
+            providers=providers,
         )
+        if use_cuda and "CUDAExecutionProvider" not in self.session.get_providers():
+            raise RuntimeError("Could not initialize the requested CUDA execution provider")
         self._input_names = [i.name for i in self.session.get_inputs()]
         self._output_names = [o.name for o in self.session.get_outputs()]
         self._rec: list[np.ndarray] = []

@@ -397,20 +397,23 @@ def render_single_video(
                         },
                     )
                     if not options.quiet:
+                        is_tty = hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
+                        prefix = "\r" if is_tty else ""
+                        end_ch = "" if is_tty else "\n"
                         if info.frame_count_est > 0 and eta is not None:
                             print(
-                                f"\r[studio-backdrop] {input_path.name}: {pct:5.1f}% "
+                                f"{prefix}[studio-backdrop] {input_path.name}: {pct:5.1f}% "
                                 f"({frames_done}/{info.frame_count_est} frames, "
                                 f"{cur_fps:.2f} fps, ETA {eta:.0f}s)",
-                                end="",
+                                end=end_ch,
                                 file=sys.stderr,
                                 flush=True,
                             )
                         else:
                             print(
-                                f"\r[studio-backdrop] {input_path.name}: "
+                                f"{prefix}[studio-backdrop] {input_path.name}: "
                                 f"{frames_done} frames ({cur_fps:.2f} fps)",
-                                end="",
+                                end=end_ch,
                                 file=sys.stderr,
                                 flush=True,
                             )

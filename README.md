@@ -1,17 +1,59 @@
-# Studio Backdrop — Antigravity Plugin (`bg-app`)
+# Studio Backdrop (`bg-app`)
 
-A self-contained, local **Antigravity plugin** for batch-replacing plain white-wall video backgrounds with **9 authentic real-DSLR office, study, and home-studio photographs** (with automatic resolution-scaled DSLR lens bokeh — zero AI-generated rooms) while keeping the speaker's pixels and original voice (`ffmpeg -c:a copy`) completely untouched.
+Replace plain white-wall video backgrounds with **9 authentic real-DSLR office, study, and home-studio photographs** (with automatic DSLR lens bokeh — zero AI-generated rooms) while keeping the speaker's pixels and original voice (`ffmpeg -c:a copy`) completely untouched.
 
-Designed specifically to run cleanly on **macOS Intel (`x86_64`)**, as well as Apple Silicon, Linux, and Windows, without Premiere/DaVinci, PyTorch, or Homebrew.
+Runs via a **standalone local Web UI** (no Antigravity required), a **one-command Modal L4 Cloud GPU CLI**, or as an **Antigravity Plugin** on macOS (Intel `x86_64` & Apple Silicon), Linux, and Windows.
 
-## Quick Install on Your Personal Laptop
+![Nine bundled real-DSLR backgrounds with their preset names](docs/background-presets.jpg)
+
+---
+
+## 1. Simple Standalone Web UI (No Antigravity Needed)
+
+Launch the local studio app in your browser with one command — or simply **double-click `Launch Studio Backdrop.command`** in Finder on macOS:
 
 ```bash
-git clone https://github.com/rahulsankrut/bg-app.git
-cd bg-app/studio-backdrop
+./start-ui.sh
+```
+
+What you get in the browser (`http://127.0.0.1:8765`):
+- **Instant video selection**: Native macOS Finder file/folder picker (zero-copy even for multi-GB 4K videos) + drag-and-drop upload.
+- **Visual 3×3 real-photo gallery** + custom photo/video background picker.
+- **Interactive Before / After split preview** with live **Lens Bokeh**, **Brightness**, and **Edge Tightness** sliders (<150 ms updates on cached matte).
+- **Modal L4 GPU or Local Mac toggle** with real-time progress bar, cancel button, inline MP4 player, and **Reveal in Finder**.
+
+---
+
+## 2. Fast Cloud GPU Rendering on Modal
+
+Link your Modal account once from the repository root:
+
+```bash
+uvx --from 'modal==1.7.1' modal setup
+```
+
+Then either toggle **Modal L4 GPU** inside the Web UI, or run one command per video in Terminal (supply a preset ID or custom image/video path as the optional second argument):
+
+```bash
+uv run backdrop.py ~/Movies/talk.mp4 executive-walnut-office
+```
+
+Useful Modal flags:
+- `--speed balanced` *(default on L4 GPU; or `fast` / `quality`)*
+- `--bg-blur 3.5` *(omit for preset's automatic f/2.0 bokeh; `0` = crisp)*
+- `--bg-brightness 1.05` / `--edge-tightness 0.1` / `--overwrite`
+
+The runner uploads the input, runs CUDA matting on a Modal L4 GPU, and saves `<stem>_<preset>.mp4` beside your input with original audio untouched (`-c:a copy`).
+
+---
+
+## 3. Optional: Antigravity Plugin
+
+If you also want to drive Studio Backdrop inside Antigravity:
+
+```bash
+cd studio-backdrop
 ./install.sh
 ```
 
-Then open **Antigravity** — **Studio Backdrop** loads automatically from `~/.gemini/config/plugins/studio-backdrop`.
-
-See [`studio-backdrop/README.md`](studio-backdrop/README.md) for full CLI flags, preset list, and Intel Mac performance tuning.
+See [`studio-backdrop/README.md`](studio-backdrop/README.md) for Antigravity plugin details and Intel Mac local CLI flags.
