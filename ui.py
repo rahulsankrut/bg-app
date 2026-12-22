@@ -72,6 +72,68 @@ PREVIEWS_DIR = CACHE_ROOT / "previews"
 PROGRESS_RE = re.compile(
     r":\s*(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\s+frames,\s*(\d+(?:\.\d+)?)\s*fps(?:,\s*ETA\s*(\d+)s)?\)"
 )
+MODAL_URL_RE = re.compile(r"https://(?:www\.)?modal\.com/\S+")
+
+
+def _find_uvx() -> Optional[str]:
+    for cand in (
+        shutil.which("uvx"),
+        str(Path.home() / ".local/bin/uvx"),
+        str(Path.home() / ".cargo/bin/uvx"),
+        "/usr/local/bin/uvx",
+        "/opt/homebrew/bin/uvx",
+    ):
+        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _write_modal_toml_default(token_id: str, token_secret: str) -> None:
+    """Safely upsert [default] token_id/token_secret in ~/.modal.toml with mode 0600."""
+    toml_path = Path.home() / ".modal.toml"
+    existing = toml_path.read_text(encoding="utf-8") if toml_path.is_file() else ""
+
+    lines = existing.splitlines()
+    out_lines: list[str] = []
+    in_default = False
+    found_default = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_default:
+                in_default = False
+            if stripped == "[default]":
+                in_default = True
+                found_default = True
+                out_lines.append("[default]")
+                out_lines.append(f'token_id = "{token_id}"')
+                out_lines.append(f'token_secret = "{token_secret}"')
+                out_lines.append("active = true")
+                continue
+        if in_default:
+            # Skip old token_id / token_secret / active keys in [default], keep any custom keys
+            key = stripped.split("=", 1)[0].strip() if "=" in stripped else ""
+            if key in ("token_id", "token_secret", "active"):
+                continue
+        out_lines.append(line)
+
+    if not found_default:
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        out_lines.extend(
+            [
+                "[default]",
+                f'token_id = "{token_id}"',
+                f'token_secret = "{token_secret}"',
+                "active = true",
+            ]
+        )
+
+    tmp = toml_path.with_name(".modal.toml.tmp")
+    tmp.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(toml_path)
+    os.chmod(toml_path, 0o600)
 
 
 def _find_uv() -> Optional[str]:
@@ -237,10 +299,140 @@ class AppState:
         self.matte_cache: OrderedDict[tuple[str, int, str], tuple] = OrderedDict()
         self.preview_engines: dict[str, RVMMattingEngine] = {}
         self.preview_lock = threading.Lock()
+        self.modal_setup_lock = threading.Lock()
+        self.modal_setup_state: dict[str, Any] = {
+            "status": "idle",  # idle | running | connected | error | cancelled
+            "message": "",
+            "auth_url": None,
+        }
+        self._modal_proc: Optional[subprocess.Popen[str]] = None
 
         # Pre-allow all bundled background images
         for p in load_presets():
             self.allow_path(p.path)
+
+    def get_modal_setup_state(self) -> dict[str, Any]:
+        with self.modal_setup_lock:
+            snap = dict(self.modal_setup_state)
+        snap["modal_configured"] = _is_modal_configured() and _find_uv() is not None
+        snap["uv_available"] = _find_uv() is not None
+        return snap
+
+    def cancel_modal_setup(self) -> bool:
+        with self.modal_setup_lock:
+            proc = self._modal_proc
+            self.modal_setup_state["status"] = "cancelled"
+            self.modal_setup_state["message"] = "Modal sign-in cancelled."
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            return True
+        return False
+
+    def start_modal_browser_auth(self) -> dict[str, Any]:
+        uv_bin = _find_uv()
+        uvx_bin = _find_uvx()
+        if not uv_bin and not uvx_bin:
+            raise RuntimeError(
+                "uv is not installed on this Mac yet. Install it once with: "
+                "curl -LsSf https://astral.sh/uv/install.sh | sh"
+            )
+
+        with self.modal_setup_lock:
+            if self._modal_proc is not None and self._modal_proc.poll() is None:
+                return self.get_modal_setup_state()
+            self.modal_setup_state = {
+                "status": "running",
+                "message": "Opening Modal sign-in in your browser... Click Approve on modal.com.",
+                "auth_url": None,
+            }
+
+        cmd = (
+            [uvx_bin, "--from", "modal==1.7.1", "modal", "token", "new"]
+            if uvx_bin
+            else [uv_bin, "tool", "run", "--from", "modal==1.7.1", "modal", "token", "new"]
+        )
+
+        def _worker() -> None:
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    env=env,
+                    start_new_session=True,
+                )
+                with self.modal_setup_lock:
+                    self._modal_proc = proc
+
+                assert proc.stdout is not None
+                last_line = ""
+                for raw in proc.stdout:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    last_line = line
+                    m = MODAL_URL_RE.search(line)
+                    with self.modal_setup_lock:
+                        if m:
+                            self.modal_setup_state["auth_url"] = m.group(0).rstrip(".,)")
+                            self.modal_setup_state["message"] = (
+                                "Waiting for you to approve sign-in on modal.com..."
+                            )
+                        elif "Token verified" in line or "Token written" in line:
+                            self.modal_setup_state["message"] = "Token verified! Saving credentials..."
+
+                rc = proc.wait()
+                with self.modal_setup_lock:
+                    self._modal_proc = None
+                    if self.modal_setup_state["status"] == "cancelled":
+                        return
+                    if rc == 0 and _is_modal_configured():
+                        self.modal_setup_state["status"] = "connected"
+                        self.modal_setup_state["message"] = "Modal account linked! Ready for L4 GPU renders."
+                    else:
+                        self.modal_setup_state["status"] = "error"
+                        self.modal_setup_state["message"] = (
+                            last_line or f"Modal setup exited with code {rc}."
+                        )
+            except Exception as exc:
+                with self.modal_setup_lock:
+                    self._modal_proc = None
+                    self.modal_setup_state["status"] = "error"
+                    self.modal_setup_state["message"] = str(exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return self.get_modal_setup_state()
+
+    def save_modal_token(self, token_id: str, token_secret: str) -> dict[str, Any]:
+        token_id = token_id.strip()
+        token_secret = token_secret.strip()
+        if not token_id.startswith("ak-") or len(token_id) < 8:
+            raise ValueError("Modal Token ID should start with 'ak-'.")
+        if not token_secret.startswith("as-") or len(token_secret) < 8:
+            raise ValueError("Modal Token Secret should start with 'as-'.")
+
+        # Cancel any running OAuth flow first
+        self.cancel_modal_setup()
+
+        # Write ~/.modal.toml cleanly (0600) — instant, zero network wait, matches `modal token set`
+        _write_modal_toml_default(token_id, token_secret)
+        with self.modal_setup_lock:
+            self.modal_setup_state = {
+                "status": "connected",
+                "message": "Modal API token saved to ~/.modal.toml! Ready for L4 GPU renders.",
+                "auth_url": None,
+            }
+        return self.get_modal_setup_state()
 
     def allow_path(self, path: Path) -> None:
         with self.lock:
@@ -775,6 +967,10 @@ def make_handler(state: AppState):
                 self._send_bytes(data, "image/jpeg", cache_control="public, max-age=86400")
                 return
 
+            if path == "/api/modal/setup":
+                self._send_json(state.get_modal_setup_state())
+                return
+
             if path.startswith("/api/jobs/"):
                 job_id = path[len("/api/jobs/") :].strip("/")
                 with state.lock:
@@ -1002,6 +1198,25 @@ def make_handler(state: AppState):
                             else float(body["bg_zoom"])
                         ),
                         edge_tightness=float(body.get("edge_tightness") or 0.0),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/modal/connect":
+                    res = state.start_modal_browser_auth()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/modal/cancel":
+                    state.cancel_modal_setup()
+                    self._send_json(state.get_modal_setup_state())
+                    return
+
+                if path == "/api/modal/token":
+                    body = self._read_json()
+                    res = state.save_modal_token(
+                        str(body.get("token_id") or ""),
+                        str(body.get("token_secret") or ""),
                     )
                     self._send_json(res)
                     return

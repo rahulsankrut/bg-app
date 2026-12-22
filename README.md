@@ -20,6 +20,7 @@ What you get in the browser (`http://127.0.0.1:8765`):
 - **Instant video selection**: Native macOS Finder file/folder picker (zero-copy even for multi-GB 4K videos) + drag-and-drop upload.
 - **Visual 3×3 real-photo gallery** + custom photo/video background picker.
 - **Interactive Before / After split preview** with live **Lens Bokeh**, **Brightness**, and **Edge Tightness** sliders (<150 ms updates on cached matte).
+- **1-Click Modal GPU setup right inside the UI**: Click **Link Modal GPU** (top-right) to sign in via Modal's browser flow or paste a Token ID/Secret — zero Terminal setup needed.
 - **Modal L4 GPU or Local Mac toggle** with real-time progress bar, cancel button, inline MP4 player, and **Reveal in Finder**.
 
 ---

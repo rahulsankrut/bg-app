@@ -86,6 +86,8 @@
       background: var(--surface);
       color: var(--text-muted);
     }
+    .pill.clickable { cursor: pointer; }
+    .pill.clickable:hover { filter: brightness(0.96); }
     .pill.ok {
       border-color: #a7f3d0;
       background: var(--green-soft);
@@ -95,6 +97,46 @@
       border-color: #fde68a;
       background: var(--amber-soft);
       color: var(--amber);
+    }
+
+    /* Modal Dialog */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      background: rgba(15, 23, 42, 0.48);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .modal-dialog {
+      width: 100%;
+      max-width: 480px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.22);
+      padding: 22px;
+    }
+    .field { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; }
+    .field label { font-size: 12px; font-weight: 600; color: var(--text-muted); }
+    .field input {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      padding: 9px 11px;
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      outline: none;
+    }
+    .field input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14); }
+    .divider-text {
+      display: flex; align-items: center; gap: 10px;
+      margin: 16px 0 12px; font-size: 11.5px; color: var(--text-muted); font-weight: 600;
+    }
+    .divider-text::before, .divider-text::after {
+      content: ""; flex: 1; height: 1px; background: var(--border);
     }
     .dot {
       width: 7px;
@@ -610,7 +652,7 @@
       <span class="brand-tag" id="versionTag">v1.2</span>
     </div>
     <div class="status-pills">
-      <span class="pill" id="modalPill"><span class="dot"></span>Checking Modal...</span>
+      <button type="button" class="pill clickable" id="modalPill" title="Click to connect or manage Modal GPU account"><span class="dot"></span>Checking Modal...</button>
       <span class="pill" id="localPill"><span class="dot"></span>Checking Local...</span>
     </div>
   </header>
@@ -743,9 +785,12 @@
           </div>
         </div>
 
-        <div class="setup-hint hidden" id="modalSetupHint">
-          <strong>Modal isn't linked on this laptop yet.</strong> Run this once in Terminal, then reload:
-          <div><code>uvx --from 'modal==1.7.1' modal setup</code></div>
+        <div class="setup-hint hidden" id="modalSetupHint" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div>
+            <strong>Modal GPU isn't linked on this laptop yet.</strong>
+            <div style="opacity:0.9;">Link your Modal account in one click to render 4K clips on an L4 GPU.</div>
+          </div>
+          <button type="button" class="btn-primary btn-sm" id="openModalSetupBtn" style="padding:8px 14px;font-size:12.5px;">Connect Modal Account</button>
         </div>
       </section>
 
@@ -770,6 +815,44 @@
     </div>
   </main>
 
+  <!-- Modal Account Link Dialog -->
+  <div class="modal-backdrop hidden" id="modalDialogBackdrop" role="dialog" aria-modal="true" aria-labelledby="modalDialogTitle">
+    <div class="modal-dialog">
+      <div class="card-header" style="margin-bottom:8px;">
+        <div class="card-title" id="modalDialogTitle" style="font-size:16px;">Connect Modal Cloud GPU</div>
+        <button type="button" class="icon-btn" id="closeModalDialogBtn" title="Close">&times;</button>
+      </div>
+      <div class="muted" style="line-height:1.45;">
+        Link your Modal account once to run fast NVIDIA L4 GPU rendering directly from this app. Credentials stay stored locally in <code>~/.modal.toml</code>.
+      </div>
+
+      <div style="margin-top:16px;display:flex;gap:8px;align-items:center;">
+        <button type="button" class="btn-primary" id="modalBrowserAuthBtn" style="flex:1;">Sign in with Browser (1-Click)</button>
+        <button type="button" class="btn-danger hidden" id="modalAuthCancelBtn">Cancel</button>
+      </div>
+
+      <div id="modalAuthStatus" class="setup-hint hidden" style="margin-top:12px;"></div>
+
+      <div class="divider-text">OR PASTE API TOKEN</div>
+
+      <div class="muted">
+        Generate a token at <a href="https://modal.com/settings/tokens" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;">modal.com/settings/tokens</a> and paste it below:
+      </div>
+      <div class="field">
+        <label for="modalTokenId">Token ID</label>
+        <input id="modalTokenId" type="text" placeholder="ak-..." autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="modalTokenSecret">Token Secret</label>
+        <input id="modalTokenSecret" type="password" placeholder="as-..." autocomplete="off" />
+      </div>
+      <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" id="modalCancelFooterBtn">Close</button>
+        <button type="button" class="btn-primary" id="saveModalTokenBtn" style="padding:8px 16px;font-size:13px;">Save Token</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const state = {
       status: null,
@@ -789,6 +872,7 @@
       previewSeq: 0,
       activeJobId: null,
       pollTimer: null,
+      modalPollTimer: null,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -825,11 +909,11 @@
 
       const modalPill = $("modalPill");
       if (data.modal_configured) {
-        modalPill.className = "pill ok";
+        modalPill.className = "pill clickable ok";
         modalPill.innerHTML = `<span class="dot"></span>Modal GPU Ready`;
       } else {
-        modalPill.className = "pill warn";
-        modalPill.innerHTML = `<span class="dot"></span>Modal Not Linked`;
+        modalPill.className = "pill clickable warn";
+        modalPill.innerHTML = `<span class="dot"></span>Link Modal GPU`;
       }
 
       const localPill = $("localPill");
@@ -1254,7 +1338,123 @@
       }
     }
 
+    async function refreshStatusOnly() {
+      const res = await fetch("/api/status");
+      const data = await res.json();
+      state.status = data;
+      const modalPill = $("modalPill");
+      if (data.modal_configured) {
+        modalPill.className = "pill clickable ok";
+        modalPill.innerHTML = `<span class="dot"></span>Modal GPU Ready`;
+      } else {
+        modalPill.className = "pill clickable warn";
+        modalPill.innerHTML = `<span class="dot"></span>Link Modal GPU`;
+      }
+      syncBackendUI();
+    }
+
+    function openModalDialog() {
+      $("modalDialogBackdrop").classList.remove("hidden");
+      $("modalAuthStatus").classList.add("hidden");
+    }
+
+    function closeModalDialog() {
+      $("modalDialogBackdrop").classList.add("hidden");
+      clearInterval(state.modalPollTimer);
+    }
+
+    function renderModalSetupStatus(info) {
+      const box = $("modalAuthStatus");
+      box.classList.remove("hidden");
+      const linkHtml = info.auth_url
+        ? `<div style="margin-top:6px;"><a href="${info.auth_url}" target="_blank" rel="noopener" style="color:var(--accent);font-weight:650;">Open Modal Sign-In Page &rarr;</a></div>`
+        : "";
+      if (info.status === "connected" || info.modal_configured) {
+        box.style.background = "var(--green-soft)";
+        box.style.borderColor = "#a7f3d0";
+        box.style.color = "var(--green)";
+        box.innerHTML = `<strong>Connected!</strong> ${info.message || "Modal account linked."}`;
+        $("modalBrowserAuthBtn").disabled = false;
+        $("modalAuthCancelBtn").classList.add("hidden");
+        clearInterval(state.modalPollTimer);
+        state.backend = "modal";
+        refreshStatusOnly();
+      } else if (info.status === "error") {
+        box.style.background = "var(--red-soft)";
+        box.style.borderColor = "#fecaca";
+        box.style.color = "var(--red)";
+        box.innerHTML = `<strong>Could not connect:</strong> ${info.message}`;
+        $("modalBrowserAuthBtn").disabled = false;
+        $("modalAuthCancelBtn").classList.add("hidden");
+        clearInterval(state.modalPollTimer);
+      } else if (info.status === "running") {
+        box.style.background = "var(--accent-soft)";
+        box.style.borderColor = "#bfdbfe";
+        box.style.color = "#1e3a8a";
+        box.innerHTML = `<div style="display:flex;align-items:center;gap:8px;"><span class="spinner"></span><span>${info.message}</span></div>${linkHtml}`;
+        $("modalBrowserAuthBtn").disabled = true;
+        $("modalAuthCancelBtn").classList.remove("hidden");
+      } else {
+        box.style.background = "var(--amber-soft)";
+        box.style.borderColor = "#fde68a";
+        box.style.color = "#78350f";
+        box.innerHTML = info.message || "Ready to connect.";
+        $("modalBrowserAuthBtn").disabled = false;
+        $("modalAuthCancelBtn").classList.add("hidden");
+      }
+    }
+
     function bindEvents() {
+      // Modal Account Link dialog
+      $("modalPill").addEventListener("click", openModalDialog);
+      $("openModalSetupBtn").addEventListener("click", openModalDialog);
+      $("closeModalDialogBtn").addEventListener("click", closeModalDialog);
+      $("modalCancelFooterBtn").addEventListener("click", closeModalDialog);
+      $("modalDialogBackdrop").addEventListener("click", (e) => {
+        if (e.target === $("modalDialogBackdrop")) closeModalDialog();
+      });
+
+      $("modalBrowserAuthBtn").addEventListener("click", async () => {
+        try {
+          const res = await fetch("/api/modal/connect", { method: "POST" });
+          const info = await res.json();
+          if (!res.ok) throw new Error(info.error || "Failed to start Modal sign-in");
+          renderModalSetupStatus(info);
+          clearInterval(state.modalPollTimer);
+          state.modalPollTimer = setInterval(async () => {
+            const r = await fetch("/api/modal/setup");
+            const cur = await r.json();
+            renderModalSetupStatus(cur);
+          }, 1000);
+        } catch (err) {
+          renderModalSetupStatus({ status: "error", message: err.message });
+        }
+      });
+
+      $("modalAuthCancelBtn").addEventListener("click", async () => {
+        clearInterval(state.modalPollTimer);
+        const res = await fetch("/api/modal/cancel", { method: "POST" });
+        const info = await res.json();
+        renderModalSetupStatus(info);
+      });
+
+      $("saveModalTokenBtn").addEventListener("click", async () => {
+        const token_id = $("modalTokenId").value.trim();
+        const token_secret = $("modalTokenSecret").value.trim();
+        try {
+          const res = await fetch("/api/modal/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token_id, token_secret }),
+          });
+          const info = await res.json();
+          if (!res.ok) throw new Error(info.error || "Invalid token");
+          $("modalTokenSecret").value = "";
+          renderModalSetupStatus(info);
+        } catch (err) {
+          renderModalSetupStatus({ status: "error", message: err.message });
+        }
+      });
       // Native macOS Finder pickers (zero-copy instant selection even for multi-GB 4K videos!)
       $("pickFinderBtn").addEventListener("click", async () => {
         const res = await fetch("/api/pick-videos", { method: "POST" });
