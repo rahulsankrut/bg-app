@@ -10,11 +10,17 @@ Runs via a **standalone local Web UI** (no Antigravity required), a **one-comman
 
 ## 1. Simple Standalone Web UI (No Antigravity Needed)
 
-Launch the local studio app in your browser with one command — or simply **double-click `Launch Studio Backdrop.command`** in Finder on macOS:
+### Easiest Way on macOS (Dock & Spotlight App — Zero Terminal Window!)
+
+Run once to install a native **`Studio Backdrop.app`** in `~/Applications`:
 
 ```bash
-./start-ui.sh
+./install-mac-app.sh
 ```
+
+After that, just press **`⌘ + Space` → type `Studio Backdrop`** (or drag `~/Applications/Studio Backdrop.app` onto your **Dock**). It starts silently in the background and opens straight in your browser; click **Quit** in the top-right corner when done.
+
+*(Alternatively, run `./start-ui.sh` in Terminal or double-click `Launch Studio Backdrop.command` in Finder.)*
 
 What you get in the browser (`http://127.0.0.1:8765`):
 - **Instant video selection**: Native macOS Finder file/folder picker (zero-copy even for multi-GB 4K videos) + drag-and-drop upload.

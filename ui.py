@@ -857,7 +857,7 @@ class AppState:
                 )
 
 
-def make_handler(state: AppState):
+def make_handler(state: AppState, shutdown_fn=None):
     class StudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1246,6 +1246,22 @@ def make_handler(state: AppState):
                     self._send_json({"ok": True})
                     return
 
+                if path == "/api/shutdown":
+                    body = self._read_json()
+                    force = bool(body.get("force", False))
+                    with state.lock:
+                        busy = any(j.status in ("queued", "running") for j in state.jobs.values())
+                    if busy and not force:
+                        self._send_json(
+                            {"error": "A render is currently running. Cancel it first or confirm quit."},
+                            status=409,
+                        )
+                        return
+                    self._send_json({"ok": True, "message": "Shutting down Studio Backdrop..."})
+                    if shutdown_fn is not None:
+                        threading.Timer(0.25, shutdown_fn).start()
+                    return
+
                 self._send_json({"error": "Not found"}, status=404)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=400)
@@ -1273,7 +1289,14 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     port = _find_open_port(args.host, args.port)
     state = AppState()
-    server = ThreadingHTTPServer((args.host, port), make_handler(state))
+    server_holder: list[ThreadingHTTPServer] = []
+
+    def _trigger_shutdown() -> None:
+        if server_holder:
+            server_holder[0].shutdown()
+
+    server = ThreadingHTTPServer((args.host, port), make_handler(state, shutdown_fn=_trigger_shutdown))
+    server_holder.append(server)
     server.daemon_threads = True
     actual_port = server.server_address[1]
     url = f"http://{args.host}:{actual_port}"
