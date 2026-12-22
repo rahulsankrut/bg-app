@@ -727,6 +727,68 @@
       white-space: pre-wrap;
       word-break: break-word;
     }
+    .cost-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid #bfdbfe;
+      font-variant-numeric: tabular-nums;
+    }
+    .cost-pill.free {
+      background: var(--green-soft);
+      color: var(--green);
+      border-color: #a7f3d0;
+    }
+    .billing-panel {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 12px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+    }
+    .billing-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .billing-metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 11px;
+    }
+    .billing-metric-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+    .billing-metric-value {
+      font-size: 18px;
+      font-weight: 700;
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+    }
+    .billing-metric-sub {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+    .billing-bar {
+      margin-top: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -905,7 +967,8 @@
       <section class="card hidden" id="jobCard">
         <div class="card-header">
           <div class="card-title" id="jobTitle">Rendering...</div>
-          <div style="display:flex;gap:8px;align-items:center;">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span class="cost-pill hidden" id="jobCostPill"></span>
             <span class="muted" id="jobElapsed">0s</span>
             <button class="btn-sm" id="toggleLogsBtn">Show Logs</button>
           </div>
@@ -965,6 +1028,40 @@
         Link your Modal account once to run fast NVIDIA L4 GPU rendering directly from this app. Credentials stay stored locally in <code>~/.modal.toml</code>.
       </div>
 
+      <!-- Modal Monthly Usage & Credits Panel -->
+      <div class="billing-panel" id="modalBillingPanel">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span style="font-size:12.5px;font-weight:650;" id="billingPanelTitle">Modal Usage &amp; Credits</span>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <button type="button" class="btn-sm" id="refreshBillingBtn">Refresh</button>
+            <a class="btn btn-sm" id="openModalBillingLink" href="https://modal.com/settings" target="_blank" rel="noopener">Modal Billing &#8599;</a>
+          </div>
+        </div>
+        <div class="billing-grid">
+          <div class="billing-metric">
+            <div class="billing-metric-label">Used This Month</div>
+            <div class="billing-metric-value" id="billingUsedVal">—</div>
+            <div class="billing-metric-sub" id="billingUsedSub">Checking Modal...</div>
+          </div>
+          <div class="billing-metric">
+            <div class="billing-metric-label">Est. Credits Left</div>
+            <div class="billing-metric-value" style="color:var(--green);" id="billingLeftVal">—</div>
+            <div class="billing-metric-sub" id="billingLeftSub">of $30/mo Starter credits</div>
+          </div>
+        </div>
+        <div class="billing-bar">
+          <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+            <span class="muted" style="font-size:11px;">Plan credits:</span>
+            <button type="button" class="chip" id="creditPlan30Btn" data-credit-limit="30">$30 Starter</button>
+            <button type="button" class="chip" id="creditPlan100Btn" data-credit-limit="100">$100 Team</button>
+            <button type="button" class="chip" id="creditPlanCustomBtn">Custom</button>
+          </div>
+        </div>
+        <div class="muted" id="billingFootnote" style="font-size:11px;margin-top:8px;line-height:1.4;">
+          L4 GPU + 4 CPU + 8 GB RAM &approx; $0.017/min of compute (~$0.01–$0.02 per 4K clip).
+        </div>
+      </div>
+
       <div style="margin-top:16px;display:flex;gap:8px;align-items:center;">
         <button type="button" class="btn-primary" id="modalBrowserAuthBtn" style="flex:1;">Sign in with Browser (1-Click)</button>
         <button type="button" class="btn-danger hidden" id="modalAuthCancelBtn">Cancel</button>
@@ -1017,6 +1114,7 @@
       gdrivePollTimer: null,
       outputMode: "default", // "default" | "gdrive_desktop" | "gdrive_rclone" | "custom"
       customOutputDir: null,
+      modalBilling: null,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -1072,6 +1170,71 @@
       const m = Math.floor(sec / 60);
       const s = Math.round(sec % 60);
       return `${m}:${String(s).padStart(2, "0")}`;
+    }
+
+    function fmtUsd(amount) {
+      if (amount === null || amount === undefined || Number.isNaN(Number(amount))) return "—";
+      const v = Math.max(0, Number(amount));
+      if (v === 0) return "$0.00";
+      if (v < 0.01) return `$${v.toFixed(4)}`;
+      if (v < 1.0) return `$${v.toFixed(3)}`;
+      return `$${v.toFixed(2)}`;
+    }
+
+    function renderModalBilling(b) {
+      state.modalBilling = b;
+      const pill = $("modalPill");
+      const st = state.status || {};
+      if (st.modal_configured && b && b.configured) {
+        const leftStr = fmtUsd(b.credits_remaining_usd);
+        const usedStr = fmtUsd(b.effective_month_spend_usd);
+        pill.className = "pill clickable ok";
+        pill.innerHTML = `<span class="dot"></span>Modal GPU &bull; ~${escHtml(leftStr)} left`;
+        pill.title = `Used this month: ${usedStr} • Est. ${leftStr} of $${b.monthly_credit_limit_usd}/mo credits left (click for details)`;
+      }
+
+      if (!b) return;
+      const limit = Number(b.monthly_credit_limit_usd || 30);
+      $("openModalBillingLink").href = b.billing_url || "https://modal.com/settings";
+      $("billingPanelTitle").textContent = b.workspace
+        ? `Modal Credits (${b.workspace})`
+        : "Modal Usage & Credits";
+
+      if (!b.configured) {
+        $("billingUsedVal").textContent = "—";
+        $("billingUsedSub").textContent = "Connect Modal to track live usage";
+        $("billingLeftVal").textContent = `$${limit.toFixed(0)}/mo`;
+        $("billingLeftSub").textContent =
+          Math.abs(limit - 30) < 0.01 ? "Free monthly Starter credits" : "Selected monthly allowance";
+      } else {
+        $("billingUsedVal").textContent = fmtUsd(b.effective_month_spend_usd);
+        $("billingUsedSub").textContent =
+          b.spend_source === "modal_api"
+            ? `Live from Modal (${b.cycle})`
+            : `App tracked (${b.local_tracked_renders || 0} renders)`;
+        $("billingLeftVal").textContent = `~${fmtUsd(b.credits_remaining_usd)}`;
+        $("billingLeftSub").textContent = `of $${limit.toFixed(2)}/mo allowance`;
+      }
+
+      $("creditPlan30Btn").classList.toggle("active", Math.abs(limit - 30) < 0.01);
+      $("creditPlan100Btn").classList.toggle("active", Math.abs(limit - 100) < 0.01);
+      $("creditPlanCustomBtn").classList.toggle("active", Math.abs(limit - 30) >= 0.01 && Math.abs(limit - 100) >= 0.01);
+
+      const rateMin = Number(b.rate_per_min_usd || 0.0166);
+      const errNote = b.configured && !b.available && b.error
+        ? ` (Live Modal billing API note: ${b.error})`
+        : "";
+      $("billingFootnote").textContent =
+        `L4 GPU + 4 CPU + 8 GB RAM ≈ $${rateMin.toFixed(3)}/min of compute. Exact Stripe balance is always visible in Modal Billing ↗.${errNote}`;
+    }
+
+    async function fetchModalBilling(forceRefresh = false) {
+      try {
+        const res = await fetch(`/api/modal/billing${forceRefresh ? "?refresh=1" : ""}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        renderModalBilling(data);
+      } catch (_) {}
     }
 
     function currentBgSpec() {
@@ -1152,6 +1315,9 @@
       setupSplitDrag();
       bindEvents();
       await reattachExistingJob();
+      if (data.modal_configured) {
+        fetchModalBilling(false);
+      }
     }
 
     async function reattachExistingJob() {
@@ -1643,6 +1809,9 @@
             state.activeJobId = null;
             $("cancelBtn").classList.add("hidden");
             updateRenderButton();
+            if (job.backend === "modal") {
+              fetchModalBilling(true);
+            }
           }
         } catch (_) {}
       }, 1000);
@@ -1651,6 +1820,18 @@
     function renderJobState(job) {
       $("jobElapsed").textContent = `${job.elapsed_sec}s`;
       $("jobPhase").textContent = job.phase;
+      const costPill = $("jobCostPill");
+      if (job.backend === "local" && ["completed", "running"].includes(job.status)) {
+        costPill.className = "cost-pill free";
+        costPill.textContent = "$0.00 (Local)";
+      } else if (job.backend === "modal" && job.total_cost_usd !== null && job.total_cost_usd !== undefined) {
+        const label = job.total_videos > 1 ? "Batch cost" : "Video cost";
+        const gpuNote = job.total_gpu_seconds > 0 ? ` (${job.total_gpu_seconds}s L4)` : "";
+        costPill.className = "cost-pill";
+        costPill.textContent = `${label}: ~${fmtUsd(job.total_cost_usd)}${gpuNote}`;
+      } else {
+        costPill.className = "cost-pill hidden";
+      }
       const pct = Math.max(job.status === "running" ? 4 : 0, job.overall_percent || 0);
       const bar = $("jobProgressBar");
       bar.style.width = `${pct}%`;
@@ -1695,11 +1876,17 @@
           const driveBtn = item.gdrive_output_url
             ? `<a class="btn btn-sm" style="border-color:#a7f3d0;background:var(--green-soft);color:var(--green);" href="${escHtml(item.gdrive_output_url)}" target="_blank" rel="noopener">Open in Google Drive &#8599;</a>`
             : "";
-          const savedMsg = item.gdrive_uploaded
+          const costSuffix =
+            job.backend === "local"
+              ? " &bull; Local ($0.00)"
+              : item.cost_usd !== null && item.cost_usd !== undefined
+              ? ` &bull; Modal L4: ${Number(item.gpu_seconds || 0).toFixed(1)}s (~${fmtUsd(item.cost_usd)})`
+              : "";
+          const savedMsg = (item.gdrive_uploaded
             ? "Uploaded to Google Drive &bull; Audio untouched (-c:a copy)"
             : (state.outputMode === "gdrive_desktop"
                 ? "Saved to Google Drive folder &bull; Audio untouched (-c:a copy)"
-                : "Saved &bull; Audio untouched (-c:a copy)");
+                : "Saved &bull; Audio untouched (-c:a copy)")) + costSuffix;
           const outFileName = item.output_path.split("/").pop() || item.input_name;
           card.innerHTML = `
             <div class="result-head">
@@ -1761,6 +1948,9 @@
       }
       syncBackendUI();
       syncOutputUI();
+      if (data.modal_configured) {
+        fetchModalBilling(true);
+      }
     }
 
     function openGdriveDialog() {
@@ -1822,6 +2012,7 @@
     function openModalDialog() {
       $("modalDialogBackdrop").classList.remove("hidden");
       $("modalAuthStatus").classList.add("hidden");
+      fetchModalBilling(false);
     }
 
     function closeModalDialog() {
@@ -1895,13 +2086,40 @@
         `;
       });
 
-      // Modal Account Link dialog
+      // Modal Account Link & Billing dialog
       $("modalPill").addEventListener("click", openModalDialog);
       $("openModalSetupBtn").addEventListener("click", openModalDialog);
       $("closeModalDialogBtn").addEventListener("click", closeModalDialog);
       $("modalCancelFooterBtn").addEventListener("click", closeModalDialog);
       $("modalDialogBackdrop").addEventListener("click", (e) => {
         if (e.target === $("modalDialogBackdrop")) closeModalDialog();
+      });
+      $("refreshBillingBtn").addEventListener("click", async () => {
+        const btn = $("refreshBillingBtn");
+        btn.disabled = true;
+        btn.textContent = "Checking...";
+        await fetchModalBilling(true);
+        btn.disabled = false;
+        btn.textContent = "Refresh";
+      });
+      async function setCreditPlanLimit(val) {
+        try {
+          const res = await fetch("/api/modal/billing/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ monthly_credit_limit_usd: Number(val) }),
+          });
+          if (res.ok) renderModalBilling(await res.json());
+        } catch (_) {}
+      }
+      $("creditPlan30Btn").addEventListener("click", () => setCreditPlanLimit(30));
+      $("creditPlan100Btn").addEventListener("click", () => setCreditPlanLimit(100));
+      $("creditPlanCustomBtn").addEventListener("click", () => {
+        const cur = state.modalBilling ? state.modalBilling.monthly_credit_limit_usd : 30;
+        const raw = window.prompt("Enter your monthly Modal credit allowance in USD (e.g. 30, 100, 500):", String(cur));
+        if (raw !== null && raw.trim() !== "" && !Number.isNaN(Number(raw))) {
+          setCreditPlanLimit(Math.max(0, Number(raw)));
+        }
       });
 
       $("modalBrowserAuthBtn").addEventListener("click", async () => {

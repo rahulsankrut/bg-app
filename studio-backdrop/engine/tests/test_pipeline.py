@@ -342,8 +342,41 @@ class TestWebUIBackendAndEdgeCases(unittest.TestCase):
                 self.assertIsNotNone(final_job)
                 assert final_job is not None
                 self.assertEqual(final_job["status"], "completed", msg=final_job.get("logs"))
+                self.assertEqual(final_job["total_cost_usd"], 0.0)
                 for p in out_paths:
                     self.assertTrue(Path(p).is_file(), f"Missing rendered output: {p}")
+
+            # 4. Modal billing endpoint, allowance update, and cost ledger tracking
+            with tempfile.TemporaryDirectory() as btmp:
+                orig_billing_file = ui_mod.BILLING_STATE_FILE
+                ui_mod.BILLING_STATE_FILE = Path(btmp) / "billing_state.json"
+                try:
+                    state.record_modal_spend(0.015, 54.3)
+                    state.record_modal_spend(0.025, 90.5)
+                    cfg_req = urllib.request.Request(
+                        f"{base}/api/modal/billing/config",
+                        data=json.dumps({"monthly_credit_limit_usd": 100.0}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with opener.open(cfg_req, timeout=5) as resp:
+                        binfo = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(binfo["monthly_credit_limit_usd"], 100.0)
+                    self.assertAlmostEqual(binfo["local_tracked_spend_usd"], 0.04, places=4)
+                    self.assertEqual(binfo["local_tracked_renders"], 2)
+                    self.assertGreater(binfo["rate_per_min_usd"], 0.01)
+
+                    # Verify COST_JSON regex matches backdrop.py's output format
+                    m = ui_mod.MODAL_COST_JSON_RE.search(
+                        '[modal] COST_JSON {"gpu_seconds": 42.3, "estimated_usd": 0.01168}'
+                    )
+                    self.assertIsNotNone(m)
+                    assert m is not None
+                    parsed = json.loads(m.group(1))
+                    self.assertAlmostEqual(parsed["gpu_seconds"], 42.3, places=2)
+                    self.assertAlmostEqual(parsed["estimated_usd"], 0.01168, places=5)
+                finally:
+                    ui_mod.BILLING_STATE_FILE = orig_billing_file
         finally:
             server.shutdown()
             server.server_close()

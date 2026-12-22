@@ -14,13 +14,170 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import modal
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
+
+# Official Modal per-second compute rates (USD/sec):
+#   Nvidia L4 GPU: $0.000206/s | CPU core: $0.0000131/s | RAM GiB: $0.00000222/s
+MODAL_L4_GPU_RATE_PER_SEC = 0.000206
+MODAL_CPU_CORE_RATE_PER_SEC = 0.0000131
+MODAL_MEM_GIB_RATE_PER_SEC = 0.00000222
+WORKER_CPU_CORES = 4
+WORKER_MEM_GIB = 8
+MODAL_L4_WORKER_RATE_PER_SEC = (
+    MODAL_L4_GPU_RATE_PER_SEC
+    + WORKER_CPU_CORES * MODAL_CPU_CORE_RATE_PER_SEC
+    + WORKER_MEM_GIB * MODAL_MEM_GIB_RATE_PER_SEC
+)
+
+
+def estimate_modal_l4_cost(gpu_seconds: float) -> dict[str, Any]:
+    secs = max(0.0, float(gpu_seconds))
+    usd = secs * MODAL_L4_WORKER_RATE_PER_SEC
+    return {
+        "gpu": "L4",
+        "cpu": WORKER_CPU_CORES,
+        "memory_gib": WORKER_MEM_GIB,
+        "gpu_seconds": round(secs, 2),
+        "rate_per_sec": round(MODAL_L4_WORKER_RATE_PER_SEC, 8),
+        "estimated_usd": round(usd, 5),
+    }
+
+
+def _to_float_or_none(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        if isinstance(val, (int, float)):
+            return float(val)
+        s = str(val).strip().lstrip("$").replace(",", "")
+        return float(s)
+    except Exception:
+        return None
+
+
+def fetch_modal_billing_summary() -> dict[str, Any]:
+    """Query Modal workspace month-to-date metered spend and adjustments via SDK / CLI."""
+    out: dict[str, Any] = {
+        "available": False,
+        "cycle": "this month",
+        "workspace": None,
+        "metered_cost_usd": None,
+        "billed_cost_usd": None,
+        "credits_applied_usd": None,
+        "adjustments": [],
+        "rate_per_sec": round(MODAL_L4_WORKER_RATE_PER_SEC, 8),
+        "rate_per_min_usd": round(MODAL_L4_WORKER_RATE_PER_SEC * 60.0, 4),
+        "billing_url": "https://modal.com/settings",
+        "error": None,
+    }
+
+    # Resolve workspace name if available for direct billing URL
+    try:
+        from modal.config import config as modal_cfg
+
+        prof = modal_cfg.get("profile")
+        if prof:
+            out["workspace"] = str(prof)
+    except Exception:
+        pass
+
+    # 1. Try Modal Python SDK Workspace billing API (modal >= 1.x)
+    sdk_err: Optional[str] = None
+    try:
+        ws_cls = getattr(modal, "Workspace", None)
+        ws = None
+        if ws_cls is not None:
+            for factory in ("from_context", "current"):
+                fn = getattr(ws_cls, factory, None)
+                if callable(fn):
+                    ws = fn()
+                    break
+        if ws is not None:
+            ws_name = getattr(ws, "name", None) or getattr(ws, "workspace_name", None)
+            if ws_name:
+                out["workspace"] = str(ws_name)
+                out["billing_url"] = f"https://modal.com/settings/{ws_name}/billing"
+            billing = getattr(ws, "billing", None)
+            if billing is not None and callable(getattr(billing, "summary", None)):
+                summary = billing.summary(cycle="this month")
+                metered = _to_float_or_none(getattr(summary, "metered_cost", None))
+                billed = _to_float_or_none(getattr(summary, "billed_cost", None))
+                raw_adj = getattr(summary, "adjustments", None) or []
+                adj_list = []
+                for item in raw_adj:
+                    if isinstance(item, dict):
+                        adj_list.append(item)
+                    else:
+                        adj_list.append(
+                            {
+                                "label": str(
+                                    getattr(item, "description", None)
+                                    or getattr(item, "name", None)
+                                    or getattr(item, "type", None)
+                                    or "Adjustment"
+                                ),
+                                "amount": _to_float_or_none(
+                                    getattr(item, "amount", None) or getattr(item, "cost", None)
+                                ),
+                            }
+                        )
+                out["metered_cost_usd"] = round(metered, 4) if metered is not None else None
+                out["billed_cost_usd"] = round(billed, 4) if billed is not None else None
+                if metered is not None and billed is not None:
+                    out["credits_applied_usd"] = round(max(0.0, metered - billed), 4)
+                out["adjustments"] = adj_list
+                out["available"] = metered is not None or billed is not None
+                if out["available"]:
+                    return out
+    except Exception as exc:
+        sdk_err = str(exc)
+
+    # 2. Fallback: run `modal billing summary --for "this month" --json` CLI in same env
+    try:
+        res = subprocess.run(
+            [sys.executable, "-m", "modal", "billing", "summary", "--for", "this month", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            if isinstance(data, list) and data:
+                data = data[0]
+            if isinstance(data, dict):
+                metered = _to_float_or_none(
+                    data.get("metered_cost") or data.get("metered_cost_usd") or data.get("total_cost")
+                )
+                billed = _to_float_or_none(
+                    data.get("billed_cost") or data.get("billed_cost_usd")
+                )
+                out["metered_cost_usd"] = round(metered, 4) if metered is not None else None
+                out["billed_cost_usd"] = round(billed, 4) if billed is not None else None
+                if metered is not None and billed is not None:
+                    out["credits_applied_usd"] = round(max(0.0, metered - billed), 4)
+                if isinstance(data.get("adjustments"), list):
+                    out["adjustments"] = data["adjustments"]
+                if data.get("workspace"):
+                    out["workspace"] = str(data["workspace"])
+                    out["billing_url"] = f"https://modal.com/settings/{data['workspace']}/billing"
+                out["available"] = metered is not None or billed is not None
+                if out["available"]:
+                    return out
+        else:
+            err_txt = (res.stderr or res.stdout or "").strip()
+            out["error"] = err_txt or sdk_err or "Modal billing summary unavailable."
+    except Exception as exc:
+        out["error"] = str(exc) or sdk_err
+
+    return out
 
 
 def _is_gdrive(val: str) -> bool:
@@ -44,7 +201,8 @@ def render(
     matte_max_side: int = 1920,
     crf: int = 19,
     gdrive_source: Optional[str] = None,
-) -> None:
+) -> dict[str, Any]:
+    t0 = time.monotonic()
     if gdrive_source:
         from studio_backdrop.gdrive import download_gdrive_file
 
@@ -84,9 +242,17 @@ def render(
         cmd += ["--bg-zoom", str(bg_zoom)]
     subprocess.run(cmd, check=True)
     volume.commit()
+    return {"gpu_seconds": round(time.monotonic() - t0, 2)}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    # Fast utility mode: query Modal workspace month-to-date spend & credits as JSON
+    if argv is None:
+        argv = sys.argv[1:]
+    if "--billing-summary" in argv:
+        print(json.dumps(fetch_modal_billing_summary()), flush=True)
+        return 0
+
     plugin = Path(__file__).resolve().parent / "studio-backdrop"
     engine_dir = plugin / "engine"
     if str(engine_dir) not in sys.path:
@@ -277,8 +443,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         worker = app.function(
             image=image,
             gpu="L4",
-            cpu=4,
-            memory=8192,
+            cpu=WORKER_CPU_CORES,
+            memory=WORKER_MEM_GIB * 1024,
             timeout=10800,
             volumes={"/job": volume},
             serialized=True,
@@ -304,8 +470,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"[modal] Rendering on L4 GPU (preset={label}, speed={args.speed})...",
             flush=True,
         )
+        t_remote = time.monotonic()
         with app.run():
-            worker.remote(
+            remote_stats = worker.remote(
                 "/job" + source_in_vol if source_in_vol else "",
                 background,
                 volume,
@@ -318,6 +485,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                 crf=args.crf,
                 gdrive_source=gdrive_url,
             )
+        gpu_secs = (
+            float(remote_stats.get("gpu_seconds"))
+            if isinstance(remote_stats, dict) and remote_stats.get("gpu_seconds") is not None
+            else (time.monotonic() - t_remote)
+        )
+        cost_info = estimate_modal_l4_cost(gpu_secs)
+        print(f"[modal] COST_JSON {json.dumps(cost_info)}", flush=True)
+        print(
+            f"[modal] L4 GPU compute: {cost_info['gpu_seconds']:.1f}s "
+            f"(~${cost_info['estimated_usd']:.4f} at ${cost_info['rate_per_sec'] * 60:.3f}/min)",
+            flush=True,
+        )
 
         print(f"[modal] Downloading rendered MP4 -> {output.name}...", flush=True)
         with tempfile.NamedTemporaryFile(

@@ -31,6 +31,7 @@ import uuid
 import webbrowser
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -81,6 +82,11 @@ PREVIEWS_DIR = CACHE_ROOT / "previews"
 GDRIVE_CACHE_DIR = CACHE_ROOT / "gdrive"
 PID_FILE = CACHE_ROOT / "server.pid"
 SERVER_INFO_FILE = CACHE_ROOT / "server.json"
+BILLING_STATE_FILE = CACHE_ROOT / "billing_state.json"
+
+DEFAULT_MODAL_MONTHLY_CREDITS_USD = 30.0
+MODAL_L4_RATE_PER_SEC_USD = 0.000206 + 4 * 0.0000131 + 8 * 0.00000222
+MODAL_L4_RATE_PER_MIN_USD = round(MODAL_L4_RATE_PER_SEC_USD * 60.0, 4)
 
 
 class ActiveJobConflictError(RuntimeError):
@@ -92,6 +98,7 @@ PROGRESS_RE = re.compile(
     r":\s*(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\s+frames,\s*(\d+(?:\.\d+)?)\s*fps(?:,\s*ETA\s*(\d+)s)?\)"
 )
 GDRIVE_DL_RE = re.compile(r"\[gdrive\]\s+Downloading\s+.*?:\s*(\d+)%")
+MODAL_COST_JSON_RE = re.compile(r"\[modal\]\s+COST_JSON\s+(\{.*\})")
 MODAL_URL_RE = re.compile(r"https://(?:www\.)?modal\.com/\S+")
 ANY_URL_RE = re.compile(r"https?://\S+")
 
@@ -286,7 +293,7 @@ class JobItemState:
     input_path: str
     input_name: str
     output_path: str = ""
-    source_type: str = "local"  # "local" | "gdrive"
+    source_type: str = "local"  # "local" | "gdrive" | "upload"
     gdrive_output_url: Optional[str] = None
     gdrive_uploaded: bool = False
     status: str = "queued"  # queued | running | done | error | cancelled
@@ -294,6 +301,8 @@ class JobItemState:
     percent: float = 0.0
     render_fps: float = 0.0
     eta_sec: Optional[int] = None
+    gpu_seconds: float = 0.0
+    cost_usd: Optional[float] = None
     error: Optional[str] = None
 
 
@@ -339,6 +348,13 @@ class RenderJob:
                 if self.status in ("queued", "running")
                 else self.elapsed_sec
             )
+            total_gpu_seconds = round(sum(it.gpu_seconds for it in self.items), 2)
+            cost_values = [it.cost_usd for it in self.items if it.cost_usd is not None]
+            total_cost_usd = (
+                round(sum(cost_values), 5)
+                if cost_values
+                else (0.0 if self.backend == "local" else None)
+            )
             return {
                 "id": self.id,
                 "backend": self.backend,
@@ -350,6 +366,8 @@ class RenderJob:
                 "current_index": self.current_index,
                 "total_videos": len(self.items),
                 "elapsed_sec": elapsed,
+                "total_gpu_seconds": total_gpu_seconds,
+                "total_cost_usd": total_cost_usd,
                 "items": [
                     {
                         "input_path": it.input_path,
@@ -363,6 +381,8 @@ class RenderJob:
                         "percent": round(it.percent, 1),
                         "render_fps": it.render_fps,
                         "eta_sec": it.eta_sec,
+                        "gpu_seconds": round(it.gpu_seconds, 2),
+                        "cost_usd": round(it.cost_usd, 5) if it.cost_usd is not None else None,
                         "error": it.error,
                     }
                     for it in self.items
@@ -400,6 +420,9 @@ class AppState:
             "auth_url": None,
         }
         self._modal_proc: Optional[subprocess.Popen[str]] = None
+        self.billing_lock = threading.Lock()
+        self._billing_cache: Optional[dict[str, Any]] = None
+        self._billing_cache_ts: float = 0.0
         self.gdrive_setup_lock = threading.Lock()
         self.gdrive_setup_state: dict[str, Any] = {
             "status": "idle",
@@ -613,6 +636,178 @@ class AppState:
         snap["modal_configured"] = _is_modal_configured() and _find_uv() is not None
         snap["uv_available"] = _find_uv() is not None
         return snap
+
+    def _current_month_key(self) -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m")
+
+    def _load_billing_ledger(self) -> dict[str, Any]:
+        month = self._current_month_key()
+        default = {
+            "monthly_credit_limit_usd": DEFAULT_MODAL_MONTHLY_CREDITS_USD,
+            "month": month,
+            "local_tracked_spend_usd": 0.0,
+            "local_tracked_gpu_seconds": 0.0,
+            "local_tracked_renders": 0,
+        }
+        if not BILLING_STATE_FILE.is_file():
+            return default
+        try:
+            data = json.loads(BILLING_STATE_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return default
+            limit = float(data.get("monthly_credit_limit_usd", DEFAULT_MODAL_MONTHLY_CREDITS_USD))
+            if data.get("month") != month:
+                return {
+                    "monthly_credit_limit_usd": max(0.0, limit),
+                    "month": month,
+                    "local_tracked_spend_usd": 0.0,
+                    "local_tracked_gpu_seconds": 0.0,
+                    "local_tracked_renders": 0,
+                }
+            return {
+                "monthly_credit_limit_usd": max(0.0, limit),
+                "month": month,
+                "local_tracked_spend_usd": max(0.0, float(data.get("local_tracked_spend_usd", 0.0))),
+                "local_tracked_gpu_seconds": max(0.0, float(data.get("local_tracked_gpu_seconds", 0.0))),
+                "local_tracked_renders": max(0, int(data.get("local_tracked_renders", 0))),
+            }
+        except Exception:
+            return default
+
+    def _save_billing_ledger(self, ledger: dict[str, Any]) -> None:
+        try:
+            BILLING_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = BILLING_STATE_FILE.with_name("billing_state.json.tmp")
+            tmp.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+            tmp.replace(BILLING_STATE_FILE)
+        except Exception:
+            pass
+
+    def record_modal_spend(self, cost_usd: float, gpu_seconds: float) -> None:
+        with self.billing_lock:
+            ledger = self._load_billing_ledger()
+            ledger["local_tracked_spend_usd"] = round(
+                ledger["local_tracked_spend_usd"] + max(0.0, float(cost_usd)), 5
+            )
+            ledger["local_tracked_gpu_seconds"] = round(
+                ledger["local_tracked_gpu_seconds"] + max(0.0, float(gpu_seconds)), 2
+            )
+            ledger["local_tracked_renders"] = int(ledger["local_tracked_renders"]) + 1
+            self._save_billing_ledger(ledger)
+            self._billing_cache = None
+            self._billing_cache_ts = 0.0
+
+    def set_monthly_credit_limit(self, limit_usd: float) -> dict[str, Any]:
+        val = float(limit_usd)
+        if val < 0 or val > 1_000_000:
+            raise ValueError("Monthly credit allowance must be between $0 and $1,000,000.")
+        with self.billing_lock:
+            ledger = self._load_billing_ledger()
+            ledger["monthly_credit_limit_usd"] = round(val, 2)
+            self._save_billing_ledger(ledger)
+            self._billing_cache = None
+            self._billing_cache_ts = 0.0
+        return self.get_modal_billing(force_refresh=False)
+
+    def get_modal_billing(self, force_refresh: bool = False) -> dict[str, Any]:
+        uv_bin = _find_uv()
+        configured = _is_modal_configured() and uv_bin is not None
+        with self.billing_lock:
+            ledger = self._load_billing_ledger()
+            if (
+                not force_refresh
+                and self._billing_cache is not None
+                and (time.monotonic() - self._billing_cache_ts) < 60.0
+            ):
+                return dict(self._billing_cache)
+
+        raw: dict[str, Any] = {
+            "available": False,
+            "cycle": ledger["month"],
+            "workspace": None,
+            "metered_cost_usd": None,
+            "billed_cost_usd": None,
+            "credits_applied_usd": None,
+            "adjustments": [],
+            "billing_url": "https://modal.com/settings",
+            "error": None if configured else "Modal is not connected yet.",
+        }
+
+        if configured and uv_bin:
+            try:
+                res = subprocess.run(
+                    [
+                        uv_bin,
+                        "run",
+                        "--python",
+                        "3.12",
+                        str(REPO_ROOT / "backdrop.py"),
+                        "--billing-summary",
+                    ],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    # Parse last JSON line in case uv printed any status line before it
+                    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("{")]
+                    if lines:
+                        parsed = json.loads(lines[-1])
+                        if isinstance(parsed, dict):
+                            raw.update(parsed)
+                elif res.stderr.strip():
+                    raw["error"] = res.stderr.strip().splitlines()[-1]
+            except Exception as exc:
+                raw["error"] = str(exc)
+
+        limit_usd = float(ledger["monthly_credit_limit_usd"])
+        local_spend = float(ledger["local_tracked_spend_usd"])
+        metered = raw.get("metered_cost_usd")
+        if metered is not None:
+            effective_spend = float(metered)
+            spend_source = "modal_api"
+        elif configured:
+            effective_spend = local_spend
+            spend_source = "local_estimate"
+        else:
+            effective_spend = 0.0
+            spend_source = "none"
+
+        credits_remaining = round(max(0.0, limit_usd - effective_spend), 4)
+        result = {
+            "configured": configured,
+            "available": bool(raw.get("available")),
+            "spend_source": spend_source,
+            "cycle": ledger["month"],
+            "workspace": raw.get("workspace"),
+            "metered_cost_usd": round(float(metered), 4) if metered is not None else None,
+            "billed_cost_usd": (
+                round(float(raw["billed_cost_usd"]), 4)
+                if raw.get("billed_cost_usd") is not None
+                else None
+            ),
+            "credits_applied_usd": (
+                round(float(raw["credits_applied_usd"]), 4)
+                if raw.get("credits_applied_usd") is not None
+                else None
+            ),
+            "adjustments": raw.get("adjustments") or [],
+            "local_tracked_spend_usd": round(local_spend, 4),
+            "local_tracked_renders": ledger["local_tracked_renders"],
+            "effective_month_spend_usd": round(effective_spend, 4),
+            "monthly_credit_limit_usd": round(limit_usd, 2),
+            "credits_remaining_usd": credits_remaining,
+            "rate_per_sec_usd": round(MODAL_L4_RATE_PER_SEC_USD, 8),
+            "rate_per_min_usd": MODAL_L4_RATE_PER_MIN_USD,
+            "billing_url": raw.get("billing_url") or "https://modal.com/settings",
+            "error": raw.get("error"),
+        }
+        with self.billing_lock:
+            self._billing_cache = dict(result)
+            self._billing_cache_ts = time.monotonic()
+        return result
 
     def cancel_modal_setup(self) -> bool:
         with self.modal_setup_lock:
@@ -1264,7 +1459,21 @@ class AppState:
                             continue
                         job.add_log(line)
 
-                        # Parse live progress phases
+                        # Parse live progress phases & Modal GPU cost telemetry
+                        cm = MODAL_COST_JSON_RE.search(line)
+                        if cm:
+                            try:
+                                cdata = json.loads(cm.group(1))
+                                gpu_s = float(cdata.get("gpu_seconds") or 0.0)
+                                est_usd = float(cdata.get("estimated_usd") or 0.0)
+                                with job._lock:
+                                    item.gpu_seconds = round(gpu_s, 2)
+                                    item.cost_usd = round(est_usd, 5)
+                                self.record_modal_spend(est_usd, gpu_s)
+                            except Exception:
+                                pass
+                            continue
+
                         m = PROGRESS_RE.search(line)
                         with job._lock:
                             if m:
@@ -1310,6 +1519,8 @@ class AppState:
                         item.phase = "Cancelled"
                     elif rc == 0 and Path(item.output_path).is_file():
                         self.allow_path(Path(item.output_path))
+                        if job.backend == "local" and item.cost_usd is None:
+                            item.cost_usd = 0.0
                         item.percent = 96.0 if job.upload_to_gdrive else 100.0
                         item.eta_sec = 0
                         if job.upload_to_gdrive:
@@ -1541,6 +1752,11 @@ def make_handler(state: AppState, shutdown_fn=None):
 
             if path == "/api/modal/setup":
                 self._send_json(state.get_modal_setup_state())
+                return
+
+            if path == "/api/modal/billing":
+                refresh = (qs.get("refresh") or ["0"])[0] == "1"
+                self._send_json(state.get_modal_billing(force_refresh=refresh))
                 return
 
             if path == "/api/gdrive/setup":
@@ -1900,6 +2116,16 @@ def make_handler(state: AppState, shutdown_fn=None):
                         str(body.get("token_id") or ""),
                         str(body.get("token_secret") or ""),
                     )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/modal/billing/config":
+                    body = self._read_json()
+                    limit = body.get("monthly_credit_limit_usd")
+                    if limit is None:
+                        self._send_json({"error": "Missing monthly_credit_limit_usd"}, status=400)
+                        return
+                    res = state.set_monthly_credit_limit(float(limit))
                     self._send_json(res)
                     return
 
