@@ -16,6 +16,12 @@ BUNDLE_APP="${RES_DIR}/app"
 ICON_PNG="${REPO_ROOT}/studio-backdrop/assets/icon.png"
 
 mkdir -p "${TARGET_PARENT}"
+
+# Stop any running older Studio Backdrop instance so the rebuilt app immediately serves fresh code
+if [[ -x "${REPO_ROOT}/stop-ui.sh" && "${STUDIO_BACKDROP_KEEP_RUNNING:-0}" != "1" ]]; then
+  "${REPO_ROOT}/stop-ui.sh" >/dev/null 2>&1 || true
+fi
+
 echo "==> Building self-contained macOS app: ${APP_DIR}"
 rm -rf "${APP_DIR}"
 
@@ -84,24 +90,48 @@ set -euo pipefail
 export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 RES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ROOT="${RES_DIR}/app"
-PORT="${STUDIO_BACKDROP_PORT:-8765}"
-URL="http://127.0.0.1:${PORT}"
+INFO_FILE="${HOME}/.cache/studio-backdrop/ui/server.json"
+DEFAULT_PORT="${STUDIO_BACKDROP_PORT:-8765}"
 LOG_FILE="${HOME}/Library/Logs/StudioBackdrop.log"
 
-# If already running, just open/focus the browser tab immediately
-if curl -sSf --noproxy '*' --max-time 1 "${URL}/api/status" >/dev/null 2>&1; then
-  open "${URL}"
+is_studio_running() {
+  local port="$1"
+  local body
+  body="$(curl -sSf --noproxy '*' --max-time 1 "http://127.0.0.1:${port}/api/status" 2>/dev/null || true)"
+  [[ "${body}" == *'"presets"'* ]]
+}
+
+read_recorded_port() {
+  if [[ -f "${INFO_FILE}" ]]; then
+    sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${INFO_FILE}" | head -n 1 || true
+  fi
+}
+
+# If already running (on recorded port or preferred port), open/focus browser immediately
+RECORDED_PORT="$(read_recorded_port)"
+if [[ -n "${RECORDED_PORT}" ]] && is_studio_running "${RECORDED_PORT}"; then
+  open "http://127.0.0.1:${RECORDED_PORT}"
+  exit 0
+fi
+if is_studio_running "${DEFAULT_PORT}"; then
+  open "http://127.0.0.1:${DEFAULT_PORT}"
   exit 0
 fi
 
 # Start local UI server cleanly detached in background (no hung Dock icon)
 mkdir -p "$(dirname "${LOG_FILE}")"
-nohup "${APP_ROOT}/start-ui.sh" --port "${PORT}" --no-browser >>"${LOG_FILE}" 2>&1 </dev/null &
+rm -f "${INFO_FILE}"
+nohup "${APP_ROOT}/start-ui.sh" --port "${DEFAULT_PORT}" --no-browser >>"${LOG_FILE}" 2>&1 </dev/null &
 
-# Wait up to 25s until server is listening, then open browser
+# Wait up to 25s until server writes server.json and responds on /api/status
 for _ in $(seq 1 100); do
-  if curl -sSf --noproxy '*' --max-time 1 "${URL}/api/status" >/dev/null 2>&1; then
-    open "${URL}"
+  LIVE_PORT="$(read_recorded_port)"
+  if [[ -n "${LIVE_PORT}" ]] && is_studio_running "${LIVE_PORT}"; then
+    open "http://127.0.0.1:${LIVE_PORT}"
+    exit 0
+  fi
+  if is_studio_running "${DEFAULT_PORT}"; then
+    open "http://127.0.0.1:${DEFAULT_PORT}"
     exit 0
   fi
   sleep 0.25
@@ -141,8 +171,8 @@ if [[ "${USED_OSACOMPILE}" -eq 1 ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Studio Backdrop" "${PLIST}"
   /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.studiobackdrop.app" "${PLIST}" 2>/dev/null || \
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.studiobackdrop.app" "${PLIST}"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 1.2.0" "${PLIST}" 2>/dev/null || \
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.2.0" "${PLIST}"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 1.3.0" "${PLIST}" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.3.0" "${PLIST}"
   /usr/libexec/PlistBuddy -c "Add :NSDesktopFolderUsageDescription string Studio Backdrop needs access to open and save your videos on the Desktop." "${PLIST}" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Add :NSDocumentsFolderUsageDescription string Studio Backdrop needs access to open and save your videos in Documents." "${PLIST}" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Add :NSDownloadsFolderUsageDescription string Studio Backdrop needs access to open and save your videos in Downloads." "${PLIST}" 2>/dev/null || true
@@ -167,9 +197,9 @@ WRAPPER
   <key>CFBundleIdentifier</key>
   <string>com.studiobackdrop.app</string>
   <key>CFBundleVersion</key>
-  <string>1.2.0</string>
+  <string>1.3.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.2.0</string>
+  <string>1.3.0</string>
   <key>CFBundleExecutable</key>
   <string>StudioBackdrop</string>
   <key>CFBundleIconFile</key>

@@ -64,8 +64,10 @@ from studio_backdrop.gdrive import (  # noqa: E402
 from studio_backdrop.matte import MatteConfig, RVMMattingEngine, composite_frame  # noqa: E402
 from studio_backdrop.pipeline import discover_videos  # noqa: E402
 from studio_backdrop.presets import (  # noqa: E402
+    HEIC_EXTENSIONS,
     IMAGE_EXTENSIONS,
     effective_style,
+    ensure_readable_image_path,
     get_default_preset_id,
     load_presets,
     prepare_static_background_pil,
@@ -78,6 +80,13 @@ UPLOADS_DIR = CACHE_ROOT / "uploads"
 PREVIEWS_DIR = CACHE_ROOT / "previews"
 GDRIVE_CACHE_DIR = CACHE_ROOT / "gdrive"
 PID_FILE = CACHE_ROOT / "server.pid"
+SERVER_INFO_FILE = CACHE_ROOT / "server.json"
+
+
+class ActiveJobConflictError(RuntimeError):
+    def __init__(self, message: str, active_job_id: str) -> None:
+        super().__init__(message)
+        self.active_job_id = active_job_id
 
 PROGRESS_RE = re.compile(
     r":\s*(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\s+frames,\s*(\d+(?:\.\d+)?)\s*fps(?:,\s*ETA\s*(\d+)s)?\)"
@@ -372,7 +381,12 @@ class AppState:
         self.lock = threading.Lock()
         self.allowed_paths: set[Path] = set()
         self.jobs: dict[str, RenderJob] = {}
+        self.job_order: list[str] = []
         self.preset_thumbs: dict[str, bytes] = {}
+        # Cached local encoder probe (avoid spawning ffmpeg on every /api/status poll)
+        self._encoder_probed = False
+        self._ffmpeg_ok = False
+        self._encoder_name: Optional[str] = None
         # Cache resolved Google Drive links: share_url -> DriveFileInfo
         self.gdrive_info_cache: dict[str, DriveFileInfo] = {}
         # LRU matte cache: (video_key, ts_key, speed) -> (frame_u8, fgr, pha, w, h, ts_sec)
@@ -397,6 +411,48 @@ class AppState:
         # Pre-allow all bundled background images
         for p in load_presets():
             self.allow_path(p.path)
+
+        # Prune stale cached drag-and-drop uploads & previews older than 48 hours
+        self._prune_old_cache(max_age_sec=48 * 3600)
+
+    def _prune_old_cache(self, max_age_sec: int = 48 * 3600) -> None:
+        cutoff = time.time() - max_age_sec
+        for folder in (UPLOADS_DIR, PREVIEWS_DIR):
+            try:
+                for entry in folder.iterdir():
+                    if entry.is_file() and entry.stat().st_mtime < cutoff:
+                        entry.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def get_local_encoder_info(self) -> tuple[bool, Optional[str]]:
+        if not self._encoder_probed:
+            with self.lock:
+                if not self._encoder_probed:
+                    try:
+                        ffmpeg_bin = find_ffmpeg()
+                        enc = choose_video_encoder(ffmpeg_bin, prefer_hw=True)
+                        self._ffmpeg_ok = ffmpeg_bin is not None
+                        self._encoder_name = enc[1] if len(enc) >= 2 else None
+                    except Exception:
+                        self._ffmpeg_ok = False
+                        self._encoder_name = None
+                    self._encoder_probed = True
+        return self._ffmpeg_ok, self._encoder_name
+
+    def get_active_job(self) -> Optional[RenderJob]:
+        with self.lock:
+            for jid in reversed(self.job_order):
+                job = self.jobs.get(jid)
+                if job and job.status in ("queued", "running"):
+                    return job
+        return None
+
+    def list_jobs(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self.lock:
+            recent_ids = list(reversed(self.job_order))[:limit]
+            jobs = [self.jobs[jid] for jid in recent_ids if jid in self.jobs]
+        return [j.to_dict() for j in jobs]
 
     def get_gdrive_setup_state(self) -> dict[str, Any]:
         with self.gdrive_setup_lock:
@@ -457,18 +513,21 @@ class AppState:
                     self._gdrive_proc = proc
                 assert proc.stdout is not None
                 last_line = ""
-                for raw in proc.stdout:
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    last_line = line
-                    m = ANY_URL_RE.search(line)
-                    with self.gdrive_setup_lock:
-                        if m and ("127.0.0.1" in m.group(0) or "accounts.google.com" in m.group(0)):
-                            self.gdrive_setup_state["auth_url"] = m.group(0).rstrip(".,)")
-                            self.gdrive_setup_state["message"] = (
-                                "Approve Google Drive access in your browser..."
-                            )
+                try:
+                    for raw in proc.stdout:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        last_line = line
+                        m = ANY_URL_RE.search(line)
+                        with self.gdrive_setup_lock:
+                            if m and ("127.0.0.1" in m.group(0) or "accounts.google.com" in m.group(0)):
+                                self.gdrive_setup_state["auth_url"] = m.group(0).rstrip(".,)")
+                                self.gdrive_setup_state["message"] = (
+                                    "Approve Google Drive access in your browser..."
+                                )
+                finally:
+                    proc.stdout.close()
                 rc = proc.wait()
                 with self.gdrive_setup_lock:
                     self._gdrive_proc = None
@@ -613,20 +672,23 @@ class AppState:
 
                 assert proc.stdout is not None
                 last_line = ""
-                for raw in proc.stdout:
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    last_line = line
-                    m = MODAL_URL_RE.search(line)
-                    with self.modal_setup_lock:
-                        if m:
-                            self.modal_setup_state["auth_url"] = m.group(0).rstrip(".,)")
-                            self.modal_setup_state["message"] = (
-                                "Waiting for you to approve sign-in on modal.com..."
-                            )
-                        elif "Token verified" in line or "Token written" in line:
-                            self.modal_setup_state["message"] = "Token verified! Saving credentials..."
+                try:
+                    for raw in proc.stdout:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        last_line = line
+                        m = MODAL_URL_RE.search(line)
+                        with self.modal_setup_lock:
+                            if m:
+                                self.modal_setup_state["auth_url"] = m.group(0).rstrip(".,)")
+                                self.modal_setup_state["message"] = (
+                                    "Waiting for you to approve sign-in on modal.com..."
+                                )
+                            elif "Token verified" in line or "Token written" in line:
+                                self.modal_setup_state["message"] = "Token verified! Saving credentials..."
+                finally:
+                    proc.stdout.close()
 
                 rc = proc.wait()
                 with self.modal_setup_lock:
@@ -889,6 +951,13 @@ class AppState:
         }
 
     def start_job(self, payload: dict[str, Any]) -> RenderJob:
+        active = self.get_active_job()
+        if active is not None:
+            raise ActiveJobConflictError(
+                "A render job is already running. Wait for it to finish or cancel it first.",
+                active_job_id=active.id,
+            )
+
         raw_videos = payload.get("videos") or []
         if not raw_videos:
             raise ValueError("Add at least one video first.")
@@ -899,7 +968,12 @@ class AppState:
 
         background = str(payload.get("background") or get_default_preset_id())
         resolved_bg = resolve_background(background)
-        self.allow_path(resolved_bg.path)
+        if not resolved_bg.is_video and resolved_bg.path.suffix.lower() in HEIC_EXTENSIONS:
+            converted = ensure_readable_image_path(resolved_bg.path)
+            self.allow_path(converted)
+            background = str(converted)
+        else:
+            self.allow_path(resolved_bg.path)
 
         speed = str(payload.get("speed") or "balanced")
         bg_blur = None if payload.get("bg_blur") in (None, "", "auto") else float(payload["bg_blur"])
@@ -929,6 +1003,16 @@ class AppState:
                 raise RuntimeError("Connect Google Drive Upload first (click 'Upload to Drive').")
             upload_to_gdrive = True
 
+        def _unique_output_path(dest_dir: Path, stem: str, label: str, used: set[Path]) -> Path:
+            candidate = (dest_dir / f"{stem}_{label}.mp4").resolve()
+            n = 2
+            while candidate in used:
+                candidate = (dest_dir / f"{stem}_{label}_{n}.mp4").resolve()
+                n += 1
+            used.add(candidate)
+            return candidate
+
+        used_outputs: set[Path] = set()
         items: list[JobItemState] = []
         for entry in raw_videos:
             vp_str = str(entry).strip()
@@ -946,7 +1030,7 @@ class AppState:
                     if output_dir
                     else (Path.home() / "Downloads").resolve()
                 )
-                out_p = dest_dir / f"{stem}_{resolved_bg.label}.mp4"
+                out_p = _unique_output_path(dest_dir, stem, resolved_bg.label, used_outputs)
                 self.allow_path(out_p)
                 items.append(
                     JobItemState(
@@ -961,17 +1045,32 @@ class AppState:
                 if not vp.is_file():
                     raise FileNotFoundError(f"Video not found: {vp}")
                 self.allow_path(vp)
+                is_uploaded_tmp = False
+                try:
+                    vp.relative_to(UPLOADS_DIR.resolve())
+                    is_uploaded_tmp = True
+                except ValueError:
+                    pass
+                display_name = (
+                    re.sub(r"^[0-9a-f]{6}_", "", vp.name) if is_uploaded_tmp else vp.name
+                )
+                clean_stem = Path(display_name).stem or vp.stem
                 if output_dir:
-                    out_p = Path(output_dir).expanduser().resolve() / f"{vp.stem}_{resolved_bg.label}.mp4"
+                    dest_dir = Path(output_dir).expanduser().resolve()
+                elif is_uploaded_tmp:
+                    # Drag-and-drop browser uploads live inside ~/.cache/.../uploads;
+                    # save their finished MP4 into ~/Downloads where the user can find it!
+                    dest_dir = (Path.home() / "Downloads").resolve()
                 else:
-                    out_p = vp.with_name(f"{vp.stem}_{resolved_bg.label}.mp4")
+                    dest_dir = vp.parent.resolve()
+                out_p = _unique_output_path(dest_dir, clean_stem, resolved_bg.label, used_outputs)
                 self.allow_path(out_p)
                 items.append(
                     JobItemState(
                         input_path=str(vp),
-                        input_name=vp.name,
+                        input_name=display_name,
                         output_path=str(out_p),
-                        source_type="local",
+                        source_type="upload" if is_uploaded_tmp else "local",
                     )
                 )
 
@@ -994,6 +1093,11 @@ class AppState:
         )
         with self.lock:
             self.jobs[job.id] = job
+            self.job_order.append(job.id)
+            if len(self.job_order) > 25:
+                stale_id = self.job_order.pop(0)
+                if stale_id in self.jobs and self.jobs[stale_id].status not in ("queued", "running"):
+                    del self.jobs[stale_id]
 
         t = threading.Thread(target=self._run_job_thread, args=(job,), daemon=True)
         t.start()
@@ -1153,47 +1257,50 @@ class AppState:
                     job._proc = proc
 
                 assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    job.add_log(line)
+                try:
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        job.add_log(line)
 
-                    # Parse live progress phases
-                    m = PROGRESS_RE.search(line)
-                    with job._lock:
-                        if m:
-                            pct = float(m.group(1))
-                            fps_val = float(m.group(4))
-                            eta_val = int(m.group(5)) if m.group(5) else None
-                            item.percent = pct
-                            item.render_fps = fps_val
-                            item.eta_sec = eta_val
-                            eta_txt = f" • ETA {eta_val}s" if eta_val is not None else ""
-                            item.phase = f"Rendering {pct:.1f}% ({fps_val:.1f} fps{eta_txt})"
-                        elif "[modal] Pulling video directly from Google Drive" in line:
-                            item.percent = max(item.percent, 8.0)
-                            item.phase = "Modal L4 GPU pulling video from Google Drive..."
-                        elif GDRIVE_DL_RE.search(line):
-                            gm = GDRIVE_DL_RE.search(line)
-                            if gm:
-                                item.percent = max(item.percent, 8.0 + int(gm.group(1)) * 0.1)
-                                item.phase = f"Cloud pulling from Google Drive ({gm.group(1)}%)..."
-                        elif "[modal] Uploading" in line:
-                            item.percent = max(item.percent, 5.0)
-                            item.phase = "Uploading video to Modal..."
-                        elif "[modal] Rendering on L4 GPU" in line:
-                            item.percent = max(item.percent, 12.0)
-                            item.phase = "Spinning up Modal L4 GPU..."
-                        elif "[modal] Downloading" in line:
-                            item.percent = max(item.percent, 94.0)
-                            item.phase = "Downloading finished MP4..."
-                        elif "Building image" in line or "Creating image" in line:
-                            item.phase = "Building cloud GPU image (first run only)..."
-                        job.phase = f"[{idx + 1}/{total}] {item.input_name}: {item.phase}"
-                        job.overall_percent = (
-                            sum(it.percent for it in job.items) / max(total, 1)
-                        )
+                        # Parse live progress phases
+                        m = PROGRESS_RE.search(line)
+                        with job._lock:
+                            if m:
+                                pct = float(m.group(1))
+                                fps_val = float(m.group(4))
+                                eta_val = int(m.group(5)) if m.group(5) else None
+                                item.percent = pct
+                                item.render_fps = fps_val
+                                item.eta_sec = eta_val
+                                eta_txt = f" • ETA {eta_val}s" if eta_val is not None else ""
+                                item.phase = f"Rendering {pct:.1f}% ({fps_val:.1f} fps{eta_txt})"
+                            elif "[modal] Pulling video directly from Google Drive" in line:
+                                item.percent = max(item.percent, 8.0)
+                                item.phase = "Modal L4 GPU pulling video from Google Drive..."
+                            elif GDRIVE_DL_RE.search(line):
+                                gm = GDRIVE_DL_RE.search(line)
+                                if gm:
+                                    item.percent = max(item.percent, 8.0 + int(gm.group(1)) * 0.1)
+                                    item.phase = f"Cloud pulling from Google Drive ({gm.group(1)}%)..."
+                            elif "[modal] Uploading" in line:
+                                item.percent = max(item.percent, 5.0)
+                                item.phase = "Uploading video to Modal..."
+                            elif "[modal] Rendering on L4 GPU" in line:
+                                item.percent = max(item.percent, 12.0)
+                                item.phase = "Spinning up Modal L4 GPU..."
+                            elif "[modal] Downloading" in line:
+                                item.percent = max(item.percent, 94.0)
+                                item.phase = "Downloading finished MP4..."
+                            elif "Building image" in line or "Creating image" in line:
+                                item.phase = "Building cloud GPU image (first run only)..."
+                            job.phase = f"[{idx + 1}/{total}] {item.input_name}: {item.phase}"
+                            job.overall_percent = (
+                                sum(it.percent for it in job.items) / max(total, 1)
+                            )
+                finally:
+                    proc.stdout.close()
 
                 rc = proc.wait()
                 with job._lock:
@@ -1221,7 +1328,7 @@ class AppState:
                         sum(it.percent for it in job.items) / max(total, 1)
                     )
 
-                # Optional post-render direct upload to Google Drive via rclone
+                # Optional post-render direct upload to Google Drive via rclone (cancellable)
                 if rc == 0 and not job.cancelled and job.upload_to_gdrive and Path(item.output_path).is_file():
                     rclone_bin = _find_rclone()
                     remote = _detect_rclone_gdrive_remote()
@@ -1229,13 +1336,23 @@ class AppState:
                         out_file = Path(item.output_path)
                         remote_target = f"{remote}{job.gdrive_folder.strip('/')}/{out_file.name}"
                         job.add_log(f"[gdrive] Uploading {out_file.name} -> {remote_target} ...")
-                        up = subprocess.run(
+                        up_proc = subprocess.Popen(
                             [rclone_bin, "copyto", str(out_file), remote_target],
-                            capture_output=True,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
                             text=True,
-                            check=False,
+                            start_new_session=True,
                         )
-                        if up.returncode == 0:
+                        with job._lock:
+                            job._proc = up_proc
+                        up_out, _ = up_proc.communicate()
+                        with job._lock:
+                            job._proc = None
+                        if job.cancelled:
+                            with job._lock:
+                                item.status = "cancelled"
+                                item.phase = "Cancelled during Drive upload"
+                        elif up_proc.returncode == 0:
                             lnk = subprocess.run(
                                 [rclone_bin, "link", remote_target],
                                 capture_output=True,
@@ -1254,7 +1371,7 @@ class AppState:
                                 )
                             job.add_log(f"[gdrive] Uploaded -> {drive_link or remote_target}")
                         else:
-                            err_msg = (up.stderr or up.stdout or "rclone upload failed").strip()
+                            err_msg = (up_out or "rclone upload failed").strip()
                             job.add_log(f"[gdrive] Upload warning: {err_msg}")
                             with job._lock:
                                 item.status = "done"
@@ -1372,32 +1489,26 @@ def make_handler(state: AppState, shutdown_fn=None):
                     return
 
             if path == "/api/status":
-                ffmpeg_bin = None
-                encoder = None
-                try:
-                    ffmpeg_bin = find_ffmpeg()
-                    enc = choose_video_encoder(ffmpeg_bin, prefer_hw=True)
-                    encoder = enc[1] if len(enc) >= 2 else None
-                except Exception:
-                    pass
-
+                ffmpeg_ok, encoder = state.get_local_encoder_info()
                 uv_bin = _find_uv()
                 modal_ok = _is_modal_configured() and uv_bin is not None
                 desktop_drive = _detect_gdrive_desktop_dir()
                 rclone_remote = _detect_rclone_gdrive_remote()
                 presets = load_presets()
+                active_job = state.get_active_job()
                 self._send_json(
                     {
                         "version": __version__,
                         "platform": platform.system(),
                         "machine": platform.machine(),
                         "is_macos": platform.system() == "Darwin",
-                        "ffmpeg_ok": ffmpeg_bin is not None,
+                        "ffmpeg_ok": ffmpeg_ok,
                         "encoder": encoder,
                         "uv_available": uv_bin is not None,
                         "modal_configured": modal_ok,
                         "default_backend": "modal" if modal_ok else "local",
                         "default_preset": get_default_preset_id(),
+                        "active_job_id": active_job.id if active_job else None,
                         "gdrive_desktop_dir": str(desktop_drive) if desktop_drive else None,
                         "rclone_available": _find_rclone() is not None,
                         "rclone_remote": rclone_remote,
@@ -1434,6 +1545,16 @@ def make_handler(state: AppState, shutdown_fn=None):
 
             if path == "/api/gdrive/setup":
                 self._send_json(state.get_gdrive_setup_state())
+                return
+
+            if path == "/api/jobs":
+                active_job = state.get_active_job()
+                self._send_json(
+                    {
+                        "active_job_id": active_job.id if active_job else None,
+                        "jobs": state.list_jobs(limit=10),
+                    }
+                )
                 return
 
             if path.startswith("/api/jobs/"):
@@ -1532,11 +1653,17 @@ def make_handler(state: AppState, shutdown_fn=None):
                     )
                     chosen = _run_osascript_picker(script)
                     videos = []
+                    warnings = []
                     for p in chosen:
-                        if p.suffix.lower() in VIDEO_EXTENSIONS:
+                        if p.suffix.lower() not in VIDEO_EXTENSIONS:
+                            warnings.append(f"Skipped unsupported file: {p.name}")
+                            continue
+                        try:
                             state.allow_path(p)
                             videos.append(_video_meta_dict(p))
-                    self._send_json({"videos": videos})
+                        except Exception as exc:
+                            warnings.append(f"Could not read {p.name}: {exc}")
+                    self._send_json({"videos": videos, "warnings": warnings})
                     return
 
                 if path == "/api/pick-folder":
@@ -1546,11 +1673,22 @@ def make_handler(state: AppState, shutdown_fn=None):
                     )
                     chosen = _run_osascript_picker(script)
                     videos = []
+                    warnings = []
+                    selected_folder = str(chosen[0]) if chosen else None
                     if chosen:
                         for p in discover_videos([chosen[0]], recursive=False):
-                            state.allow_path(p)
-                            videos.append(_video_meta_dict(p))
-                    self._send_json({"videos": videos})
+                            try:
+                                state.allow_path(p)
+                                videos.append(_video_meta_dict(p))
+                            except Exception as exc:
+                                warnings.append(f"Could not read {p.name}: {exc}")
+                    self._send_json(
+                        {
+                            "videos": videos,
+                            "selected_folder": selected_folder,
+                            "warnings": warnings,
+                        }
+                    )
                     return
 
                 if path == "/api/pick-output-folder":
@@ -1593,13 +1731,20 @@ def make_handler(state: AppState, shutdown_fn=None):
                         self._send_json({"background": None})
                         return
                     p = chosen[0]
+                    display_name = p.name
+                    ext = p.suffix.lower()
+                    if ext not in (IMAGE_EXTENSIONS | VIDEO_EXTENSIONS):
+                        self._send_json({"error": f"Unsupported background file type: {ext}"}, status=400)
+                        return
+                    if ext in HEIC_EXTENSIONS:
+                        p = ensure_readable_image_path(p)
                     state.allow_path(p)
                     self._send_json(
                         {
                             "background": {
                                 "path": str(p),
-                                "name": p.name,
-                                "is_video": p.suffix.lower() in VIDEO_EXTENSIONS,
+                                "name": display_name,
+                                "is_video": ext in VIDEO_EXTENSIONS,
                                 "preview_url": f"/api/media?path={urllib.parse.quote(str(p))}",
                             }
                         }
@@ -1611,41 +1756,74 @@ def make_handler(state: AppState, shutdown_fn=None):
                     raw_name = urllib.parse.unquote(self.headers.get("X-Filename") or "upload.mp4")
                     fname = _sanitize_filename(raw_name)
                     dest = UPLOADS_DIR / f"{uuid.uuid4().hex[:6]}_{fname}"
-                    remaining = int(self.headers.get("Content-Length") or 0)
-                    if remaining <= 0:
+                    expected = int(self.headers.get("Content-Length") or 0)
+                    if expected <= 0:
                         self._send_json({"error": "Empty upload body"}, status=400)
                         return
-                    with dest.open("wb") as out:
-                        while remaining > 0:
-                            chunk = self.rfile.read(min(512 * 1024, remaining))
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                            remaining -= len(chunk)
-                    state.allow_path(dest)
-                    saved = [dest]
+                    remaining = expected
+                    try:
+                        with dest.open("wb") as out:
+                            while remaining > 0:
+                                chunk = self.rfile.read(min(512 * 1024, remaining))
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                                remaining -= len(chunk)
+                    except Exception:
+                        dest.unlink(missing_ok=True)
+                        raise
+                    if remaining > 0:
+                        dest.unlink(missing_ok=True)
+                        self._send_json({"error": "Upload interrupted before finishing."}, status=400)
+                        return
 
                     if path == "/api/upload-video":
-                        videos = []
-                        for p in saved:
-                            if p.suffix.lower() in VIDEO_EXTENSIONS:
-                                videos.append(_video_meta_dict(p))
-                        self._send_json({"videos": videos})
+                        ext = dest.suffix.lower()
+                        if ext not in VIDEO_EXTENSIONS:
+                            dest.unlink(missing_ok=True)
+                            exts_list = ", ".join(sorted(VIDEO_EXTENSIONS))
+                            self._send_json(
+                                {
+                                    "error": f"Unsupported video format '{ext or '(none)'}'. Supported: {exts_list}."
+                                },
+                                status=400,
+                            )
+                            return
+                        try:
+                            meta = _video_meta_dict(dest)
+                        except Exception as exc:
+                            dest.unlink(missing_ok=True)
+                            self._send_json(
+                                {"error": f"Could not read '{raw_name}' as a video: {exc}"},
+                                status=400,
+                            )
+                            return
+                        state.allow_path(dest)
+                        meta["name"] = Path(raw_name).name
+                        meta["source_type"] = "upload"
+                        self._send_json({"videos": [meta]})
                     else:
-                        if not saved:
-                            self._send_json({"error": "No file received"}, status=400)
+                        ext = dest.suffix.lower()
+                        if ext not in (IMAGE_EXTENSIONS | VIDEO_EXTENSIONS):
+                            dest.unlink(missing_ok=True)
+                            self._send_json({"error": f"Unsupported background file type: {ext}"}, status=400)
                             return
-                        p = saved[0]
-                        if p.suffix.lower() not in (IMAGE_EXTENSIONS | VIDEO_EXTENSIONS):
-                            self._send_json({"error": f"Unsupported file type: {p.suffix}"}, status=400)
-                            return
+                        served_path = dest
+                        if ext in HEIC_EXTENSIONS:
+                            try:
+                                served_path = ensure_readable_image_path(dest)
+                            except Exception as exc:
+                                dest.unlink(missing_ok=True)
+                                self._send_json({"error": str(exc)}, status=400)
+                                return
+                        state.allow_path(served_path)
                         self._send_json(
                             {
                                 "background": {
-                                    "path": str(p),
-                                    "name": p.name,
-                                    "is_video": p.suffix.lower() in VIDEO_EXTENSIONS,
-                                    "preview_url": f"/api/media?path={urllib.parse.quote(str(p))}",
+                                    "path": str(served_path),
+                                    "name": Path(raw_name).name,
+                                    "is_video": ext in VIDEO_EXTENSIONS,
+                                    "preview_url": f"/api/media?path={urllib.parse.quote(str(served_path))}",
                                 }
                             }
                         )
@@ -1727,7 +1905,14 @@ def make_handler(state: AppState, shutdown_fn=None):
 
                 if path == "/api/jobs":
                     body = self._read_json()
-                    job = state.start_job(body)
+                    try:
+                        job = state.start_job(body)
+                    except ActiveJobConflictError as conflict:
+                        self._send_json(
+                            {"error": str(conflict), "active_job_id": conflict.active_job_id},
+                            status=409,
+                        )
+                        return
                     self._send_json(job.to_dict(), status=201)
                     return
 
@@ -1747,6 +1932,20 @@ def make_handler(state: AppState, shutdown_fn=None):
                         subprocess.Popen(["open", "-R", str(target)])
                     elif platform.system() == "Linux":
                         subprocess.Popen(["xdg-open", str(target.parent)])
+                    self._send_json({"ok": True})
+                    return
+
+                if path == "/api/open-folder":
+                    body = self._read_json()
+                    target = Path(body.get("path") or "").expanduser().resolve()
+                    folder = target if target.is_dir() else target.parent
+                    if not folder.is_dir() or not (state.is_allowed(target) or state.is_allowed(folder)):
+                        self._send_json({"error": "Folder not accessible"}, status=403)
+                        return
+                    if platform.system() == "Darwin":
+                        subprocess.Popen(["open", str(folder)])
+                    elif platform.system() == "Linux":
+                        subprocess.Popen(["xdg-open", str(folder)])
                     self._send_json({"ok": True})
                     return
 
@@ -1805,12 +2004,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         state.cancel_modal_setup()
         state.cancel_gdrive_setup()
         PID_FILE.unlink(missing_ok=True)
+        SERVER_INFO_FILE.unlink(missing_ok=True)
         os._exit(0)
 
     server = ThreadingHTTPServer((args.host, port), make_handler(state, shutdown_fn=_trigger_shutdown))
     server.daemon_threads = True
     actual_port = server.server_address[1]
     url = f"http://{args.host}:{actual_port}"
+
+    info_tmp = SERVER_INFO_FILE.with_name("server.json.tmp")
+    info_tmp.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "host": args.host,
+                "port": actual_port,
+                "url": url,
+                "version": __version__,
+            }
+        ),
+        encoding="utf-8",
+    )
+    info_tmp.replace(SERVER_INFO_FILE)
 
     print(f"Studio Backdrop UI v{__version__} running at {url}", flush=True)
     print("Press Ctrl+C to stop.", flush=True)
@@ -1824,6 +2039,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("\nShutting down Studio Backdrop UI.", flush=True)
     finally:
         PID_FILE.unlink(missing_ok=True)
+        SERVER_INFO_FILE.unlink(missing_ok=True)
         server.server_close()
     return 0
 

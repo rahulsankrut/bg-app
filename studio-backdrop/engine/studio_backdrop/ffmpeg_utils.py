@@ -52,7 +52,7 @@ class VideoInfo:
 
 
 def find_ffmpeg() -> str:
-    """Locate ffmpeg: env override -> system PATH -> bundled imageio-ffmpeg."""
+    """Locate ffmpeg: env override -> system PATH -> Homebrew -> bundled imageio-ffmpeg."""
     env_bin = os.environ.get("STUDIO_BACKDROP_FFMPEG")
     if env_bin and Path(env_bin).is_file():
         return env_bin
@@ -60,6 +60,10 @@ def find_ffmpeg() -> str:
     sys_bin = shutil.which("ffmpeg")
     if sys_bin:
         return sys_bin
+
+    for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if Path(cand).is_file() and os.access(cand, os.X_OK):
+            return cand
 
     try:
         import imageio_ffmpeg

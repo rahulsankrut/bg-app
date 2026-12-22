@@ -193,5 +193,161 @@ class TestGoogleDriveHelpers(unittest.TestCase):
         self.assertEqual(sanitize_drive_filename("raw_clip", "abc123456789"), "raw_clip.mp4")
 
 
+class TestWebUIBackendAndEdgeCases(unittest.TestCase):
+    def test_heic_conversion_on_macos(self) -> None:
+        import platform
+        import shutil
+        from PIL import Image
+        from studio_backdrop.presets import ensure_readable_image_path, prepare_static_background_pil
+
+        if platform.system() != "Darwin" or not shutil.which("sips"):
+            self.skipTest("macOS sips required for HEIC conversion test")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_jpg = tmp_dir / "sample.jpg"
+            src_heic = tmp_dir / "iphone_room.heic"
+            Image.new("RGB", (64, 64), (180, 140, 110)).save(src_jpg, format="JPEG")
+            res = subprocess.run(
+                ["sips", "-s", "format", "heic", str(src_jpg), "--out", str(src_heic)],
+                capture_output=True,
+                check=False,
+            )
+            if res.returncode != 0 or not src_heic.is_file():
+                self.skipTest("sips could not generate HEIC test fixture")
+
+            converted = ensure_readable_image_path(src_heic)
+            self.assertEqual(converted.suffix.lower(), ".jpg")
+            self.assertTrue(converted.is_file())
+            img = prepare_static_background_pil(src_heic, 128, 72)
+            self.assertEqual(img.size, (128, 72))
+
+    def test_ui_upload_validation_dedup_and_job_reattach(self) -> None:
+        import importlib.util
+        import sys
+        import threading
+        import time
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        repo_root = Path(__file__).resolve().parents[3]
+        spec = importlib.util.spec_from_file_location("studio_ui_mod", repo_root / "ui.py")
+        assert spec and spec.loader
+        ui_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = ui_mod
+        spec.loader.exec_module(ui_mod)
+
+        state = ui_mod.AppState()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ui_mod.make_handler(state))
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        base = f"http://127.0.0.1:{port}"
+
+        try:
+            # 1. /api/status returns v1.3.0 and 9 presets
+            with opener.open(f"{base}/api/status", timeout=5) as resp:
+                st = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(st["version"], "1.3.0")
+            self.assertEqual(len(st["presets"]), 9)
+            self.assertIsNone(st["active_job_id"])
+
+            # 2. Unsupported video upload returns HTTP 400 and deletes rejected file
+            before_uploads = set(ui_mod.UPLOADS_DIR.iterdir())
+            bad_req = urllib.request.Request(
+                f"{base}/api/upload-video",
+                data=b"not a video",
+                headers={"X-Filename": "notes.txt"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(bad_req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+            after_uploads = set(ui_mod.UPLOADS_DIR.iterdir())
+            self.assertEqual(before_uploads, after_uploads)
+
+            # 3. Duplicate basenames across two folders get unique output paths & concurrent 409 guard
+            ffmpeg_bin = find_ffmpeg()
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                d1, d2, out_dir = tmp_dir / "a", tmp_dir / "b", tmp_dir / "out"
+                d1.mkdir()
+                d2.mkdir()
+                v1, v2 = d1 / "clip.mp4", d2 / "clip.mp4"
+                for v in (v1, v2):
+                    subprocess.run(
+                        [
+                            ffmpeg_bin, "-y", "-v", "error",
+                            "-f", "lavfi", "-i", "color=c=white:s=320x180:r=12:d=0.25",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            str(v),
+                        ],
+                        check=True,
+                    )
+
+                # Start batch job via POST /api/jobs
+                payload = json.dumps(
+                    {
+                        "videos": [str(v1), str(v2)],
+                        "backend": "local",
+                        "background": "executive-walnut-office",
+                        "speed": "fast",
+                        "output_mode": "custom",
+                        "output_dir": str(out_dir),
+                    }
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{base}/api/jobs",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 201)
+                    job = json.loads(resp.read().decode("utf-8"))
+
+                out_paths = [it["output_path"] for it in job["items"]]
+                self.assertEqual(len(set(out_paths)), 2, f"Expected unique outputs, got {out_paths}")
+                self.assertTrue(out_paths[0].endswith("clip_executive-walnut-office.mp4"))
+                self.assertTrue(out_paths[1].endswith("clip_executive-walnut-office_2.mp4"))
+
+                # Immediate second POST /api/jobs while active returns 409 Conflict
+                req2 = urllib.request.Request(
+                    f"{base}/api/jobs",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    opener.open(req2, timeout=5)
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 409)
+                    err_body = json.loads(exc.read().decode("utf-8"))
+                    self.assertEqual(err_body["active_job_id"], job["id"])
+
+                # Poll GET /api/jobs until completed
+                final_job = None
+                for _ in range(90):
+                    with opener.open(f"{base}/api/jobs", timeout=5) as resp:
+                        listing = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(len(listing["jobs"]) >= 1)
+                    cur = listing["jobs"][0]
+                    if cur["status"] in ("completed", "error", "cancelled"):
+                        final_job = cur
+                        break
+                    time.sleep(0.25)
+
+                self.assertIsNotNone(final_job)
+                assert final_job is not None
+                self.assertEqual(final_job["status"], "completed", msg=final_job.get("logs"))
+                for p in out_paths:
+                    self.assertTrue(Path(p).is_file(), f"Missing rendered output: {p}")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

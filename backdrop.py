@@ -20,7 +20,7 @@ from typing import Optional
 import modal
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
 
 
 def _is_gdrive(val: str) -> bool:
@@ -207,6 +207,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "Available presets: " + ", ".join(presets)
             )
         label = custom.stem
+        if custom.suffix.lower() in {".heic", ".heif"}:
+            from studio_backdrop.presets import ensure_readable_image_path
+
+            custom = ensure_readable_image_path(custom)
         background = "/job/background" + custom.suffix.lower()
 
     if args.output is not None:
@@ -221,6 +225,22 @@ def main(argv: Optional[list[str]] = None) -> int:
     output.parent.mkdir(parents=True, exist_ok=True)
 
     backbone = "resnet50" if args.speed == "quality" else "mobilenetv3"
+    from studio_backdrop.models import MODEL_SPECS
+
+    model_spec = MODEL_SPECS[backbone]
+    # Download the RVM ONNX checkpoint BEFORE adding local code/assets so code or preset
+    # updates never invalidate Modal's cached CUDA + pip + ONNX model image layers.
+    model_dl_cmd = (
+        'python -c "'
+        "import pathlib, urllib.request; "
+        "d = pathlib.Path('/opt/rvm-models'); d.mkdir(parents=True, exist_ok=True); "
+        f"dst = d / '{model_spec.filename}'; "
+        f"req = urllib.request.Request('{model_spec.url}', headers={{'User-Agent': 'studio-backdrop/1.3'}}); "
+        "data = urllib.request.urlopen(req, timeout=180).read(); "
+        f"assert len(data) >= {model_spec.min_bytes}, 'Downloaded model looks truncated'; "
+        "dst.write_bytes(data)"
+        '"'
+    )
     image = (
         modal.Image.from_registry(
             "nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04", add_python="3.11"
@@ -232,7 +252,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             "pillow==11.3.0",
             "imageio-ffmpeg==0.6.0",
         )
-        .env({"PYTHONPATH": "/opt/plugin/engine", "STUDIO_BACKDROP_CUDA": "1"})
+        .env(
+            {
+                "PYTHONPATH": "/opt/plugin/engine",
+                "STUDIO_BACKDROP_CUDA": "1",
+                "STUDIO_BACKDROP_CACHE_DIR": "/opt/rvm-models",
+            }
+        )
+        .run_commands(model_dl_cmd)
         .add_local_dir(
             plugin / "engine/studio_backdrop",
             "/opt/plugin/engine/studio_backdrop",
@@ -240,9 +267,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             ignore=["**/__pycache__/**", "*.pyc"],
         )
         .add_local_dir(assets, "/opt/plugin/assets/backgrounds", copy=True)
-        .run_commands(
-            f"python -c \"from studio_backdrop.models import ensure_model; ensure_model('{backbone}')\""
-        )
     )
 
     app = modal.App("studio-backdrop")
@@ -301,10 +325,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             with partial.open("wb") as stream:
                 for chunk in volume.read_file("output.mp4"):
                     stream.write(chunk)
-            if args.overwrite:
-                partial.replace(output)
-            else:
-                os.link(partial, output)
+            if not args.overwrite and output.exists():
+                raise FileExistsError(f"Output already exists: {output}")
+            partial.replace(output)
         finally:
             partial.unlink(missing_ok=True)
 

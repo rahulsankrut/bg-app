@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +16,51 @@ from PIL import Image, ImageEnhance, ImageFilter
 from . import BACKGROUNDS_DIR
 from .ffmpeg_utils import VIDEO_EXTENSIONS, find_ffmpeg
 
-IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"})
+HEIC_EXTENSIONS = frozenset({".heic", ".heif"})
+IMAGE_EXTENSIONS = frozenset(
+    {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
+)
+
+
+def ensure_readable_image_path(path: Path) -> Path:
+    """Ensure a background image is readable by Pillow, converting macOS .heic/.heif via sips."""
+    path = Path(path).expanduser()
+    if path.suffix.lower() not in HEIC_EXTENSIONS:
+        return path
+
+    # If pillow-heif or native support already handles it, use directly
+    try:
+        with Image.open(path) as im:
+            im.verify()
+        return path
+    except Exception:
+        pass
+
+    sips_bin = shutil.which("sips") or ("/usr/bin/sips" if Path("/usr/bin/sips").is_file() else None)
+    if not sips_bin:
+        raise ValueError(
+            f"Cannot open HEIC image '{path.name}' on this system. Convert it to JPG or PNG first."
+        )
+
+    st = path.stat()
+    key = hashlib.sha256(f"{path.resolve()}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:12]
+    out_dir = Path.home() / ".cache" / "studio-backdrop" / "converted"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_jpg = out_dir / f"{path.stem}_{key}.jpg"
+    if out_jpg.is_file() and out_jpg.stat().st_size > 100:
+        return out_jpg
+
+    res = subprocess.run(
+        [sips_bin, "-s", "format", "jpeg", str(path), "--out", str(out_jpg)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0 or not out_jpg.is_file():
+        raise ValueError(
+            f"Could not convert HEIC image '{path.name}' to JPEG: {res.stderr.strip()}"
+        )
+    return out_jpg
 
 
 @dataclass(frozen=True)
@@ -195,7 +241,8 @@ def prepare_static_background_pil(
     brightness: float = 1.0,
     zoom: float = 1.0,
 ) -> Image.Image:
-    with Image.open(path) as img:
+    readable = ensure_readable_image_path(path)
+    with Image.open(readable) as img:
         return style_background_pil_image(
             img,
             target_w=target_w,
